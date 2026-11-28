@@ -214,7 +214,7 @@ class _CoreEngine:
         self._core = _core
 
     def run(self, primaries, seed, light=None, components=None, decay_components=None,
-            tracks=True, particles=0):
+            tracks=True, particles=0, families=None):
         shots = []
         for primary in primaries:
             shot = self._core.Shot()
@@ -227,7 +227,8 @@ class _CoreEngine:
             shots.append(shot)
         rows, listed, below, cpu = self.engine.run(
             shots, int(seed), None if light is None else light._sink,
-            list(components or []), list(decay_components or []), bool(tracks), int(particles))
+            list(components or []), list(decay_components or []), bool(tracks), int(particles),
+            [int(bool(f)) for f in ([] if families is None else families)])
         return (np.frombuffer(rows, TRACK_DTYPE).copy(),
                 np.frombuffer(listed, PARTICLE_DTYPE).copy(), below, cpu)
 
@@ -287,7 +288,7 @@ class Simulation:
         }
 
     def run(self, primaries, *, seed=None, light=None, components=None, decay_components=None,
-            tracks=True, particles="all"):
+            tracks=True, particles="all", families=None):
         """Simulate one event from a :class:`Primary` or a list of them (all
         shot into the same event, ``uid`` 1, 2, ... in list order); the seed
         defaults to ``config.seed + event index``.
@@ -298,20 +299,29 @@ class Simulation:
         ``decay_components[k]`` of its decay products (None: as the primary);
         every other particle has its parent's. ``tracks=False`` keeps no
         steps, ``particles`` keeps ``"all"`` particles, the ``"primaries"`` and
-        their daughters, or ``"none"``.
+        their daughters, or ``"none"``. ``families[k]`` true (a muon for
+        ``lighthit.streamed.streamed_sources(..., muons=...)``): the sink keeps
+        the steps of primary ``k`` as they are and labels the cells of its
+        descendants by the daughter of ``k`` they descend from (soft e+-,
+        gamma daughters share ``SOFT_FAMILY``); such a primary needs a light
+        component that no other primary and no ``decay_components`` entry
+        uses.
         """
         from .light import PARTICLES
         primaries = as_primaries(primaries)
         if particles not in PARTICLES:
             raise ValueError(f"particles must be one of {sorted(PARTICLES)}")
         options = {}
+        families = None if families is None else [bool(f) for f in families]
+        if families is not None and (light is None or len(families) != len(primaries)):
+            raise ValueError("families need a light sink and one flag per primary")
         if light is not None or not tracks or particles != "all" or components or decay_components:
             if self.config.backend != "core":
                 raise ValueError("light sinks and reduced records need backend='core'")
             options = dict(light=light, components=components,
                            decay_components=[-1 if c is None else int(c)
                                              for c in (decay_components or [])],
-                           tracks=tracks, particles=PARTICLES[particles])
+                           tracks=tracks, particles=PARTICLES[particles], families=families)
         index = self.events_done
         seed = self.config.seed + index if seed is None else int(seed)
         tracks, particles, below, cpu = self.engine.run(primaries, seed, **options)

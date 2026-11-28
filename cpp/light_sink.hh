@@ -10,6 +10,16 @@
 // block is processed by worker threads while Geant4 fills the next one.  The
 // direct light of a block is summed in a fixed number of chunks in a fixed
 // order, so results do not depend on the number of threads.
+//
+// Families (LightHit's streamed muons): every step carries the family of its
+// particle, the last column of the cell key, so cells never mix families.
+// Family 0 is no family (showers, and decay products moved into another
+// component); a step of family -1 (the muon itself) is kept as it is and
+// enters no cell; other values are the uid of the root of the family, a
+// daughter of the muon, or SOFT_FAMILY for every electron, positron or gamma
+// daughter (not made in a nuclear process or a decay) of total energy below
+// plan.soft_family_GeV: the soft halo that the muon route groups along the
+// muon anyway.
 #pragma once
 
 #include <array>
@@ -21,8 +31,11 @@
 namespace lhg4 {
 
 // everything lighthit.streamed.StreamPlan.arrays holds
+constexpr std::int64_t SOFT_FAMILY = std::int64_t(1) << 62;
+
 struct SinkPlan {
   int components = 1;
+  double soft_family_GeV = 0;          // 0: every daughter of a muon its own family
   double reference_phase_index = 1.35, max_phase = 0, light_per_m = 0, flight_ns_per_m = 0;
   std::vector<double> pos, ori, area;   // (n,3), (n,3), (n)
   double R = 0;
@@ -49,11 +62,12 @@ struct SinkPlan {
 struct SinkStep {
   double x, y, z, dx, dy, dz, length, c0, c2, beta, t0, t1;
   int component;
+  std::int64_t family = 0;
 };
 
 struct SinkChunk;
 
-constexpr int CELL_KEYS = 7;
+constexpr int CELL_KEYS = 8;   // the 7 keys of emission_cells._keys and the family
 constexpr int CELL_SUMS = 17;
 
 // finest-level cells of one component: open addressing on the integer keys
@@ -76,6 +90,7 @@ struct ComponentResult {
   std::int64_t pairs = 0, tested = 0, steps = 0, ring_steps = 0;
   double light = 0, ring_light = 0;
   CellMap cells;
+  std::vector<SinkStep> kept;   // the steps of family -1, in step order
 };
 
 class LightSink {
@@ -89,8 +104,8 @@ class LightSink {
   void reset();
   // one recorded vertex of a charged particle (the rows of the track format);
   // consecutive vertices of one uid make a step
-  void point(std::int64_t uid, int component, double x, double y, double z, double t,
-             double beta, double step_length);
+  void point(std::int64_t uid, int component, std::int64_t family, double x, double y, double z,
+             double t, double beta, double step_length);
   // one step after the reader's threshold (lighthit.sources.G4Shower.from_hdf5)
   void add(const SinkStep& step);
   // process what is left; results are valid afterwards

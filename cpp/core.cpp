@@ -111,8 +111,13 @@ struct State {
   // (-1: as the primary); every other particle has its parent's
   std::vector<int> primary_component, decay_component;
   std::vector<std::int8_t> component_of;   // by uid
+  // families (LightHit's streamed muons): a primary with family_primary set
+  // keeps its own steps (family -1) and labels every descendant by the uid of
+  // its daughter it descends from; all other particles have family 0
+  std::vector<char> family_primary;
+  std::vector<std::int64_t> family_of;     // by uid
   // current track
-  std::int64_t uid = 0, parent = 0, pdg = 0;
+  std::int64_t uid = 0, parent = 0, pdg = 0, family = 0;
   int component = 0;
   bool charged = false;
   double electron_cut = -1;   // internal energy units; < 0 means no in-flight kill
@@ -122,8 +127,9 @@ struct State {
     tracks.clear();
     particles.clear();
     component_of.assign(shots.size() + 1, 0);
+    family_of.assign(shots.size() + 1, 0);
     below_threshold = 0;
-    uid = parent = pdg = 0;
+    uid = parent = pdg = family = 0;
     component = 0;
     charged = false;
     electron_cut = -1;
@@ -140,12 +146,32 @@ struct State {
     const std::int64_t primaries = std::int64_t(shots.size());
     if (sink != nullptr) {
       int k = 0;
+      std::int64_t f = 0;
+      bool moved = false;   // a decay product put into another component
       if (mother == 0) k = id <= primaries ? primary_component[id - 1] : 0;
       else if (mother <= primaries && process != nullptr && process->GetProcessName() == "Decay"
-               && decay_component[mother - 1] >= 0) k = decay_component[mother - 1];
+               && decay_component[mother - 1] >= 0) {
+        k = decay_component[mother - 1];
+        moved = true;
+      }
       else k = mother < std::int64_t(component_of.size()) ? component_of[mother] : 0;
-      if (id >= std::int64_t(component_of.size())) component_of.resize(std::size_t(id) * 3 / 2 + 16, 0);
+      if (mother == 0) f = id <= primaries && family_primary[id - 1] ? -1 : 0;
+      else if (mother <= primaries && family_primary[mother - 1]) {
+        f = moved ? 0 : id;
+        const int code = std::abs(definition->GetPDGEncoding());
+        const std::string name = process == nullptr ? "" : process->GetProcessName();
+        if (!moved && (code == 11 || code == 22) && name.find("Nucl") == std::string::npos
+            && name.find("nucl") == std::string::npos && name != "Decay"
+            && track->GetTotalEnergy() / GeV < sink->plan().soft_family_GeV)
+          f = SOFT_FAMILY;
+      }
+      else f = mother < std::int64_t(family_of.size()) ? family_of[mother] : 0;
+      if (id >= std::int64_t(component_of.size())) {
+        component_of.resize(std::size_t(id) * 3 / 2 + 16, 0);
+        family_of.resize(component_of.size(), 0);
+      }
       component_of[id] = std::int8_t(k);
+      family_of[id] = f;
     }
     if (record_particles == 2 || (record_particles == 1 && mother > primaries)) return;
     ParticleRow row{};
@@ -176,7 +202,7 @@ struct State {
     if (record_tracks)
       tracks.push_back(TrackRow{uid, parent, pdg, x, y, z, t, beta, length,
                                 point->GetKineticEnergy() / GeV});
-    if (sink != nullptr) sink->point(uid, component, x, y, z, t, beta, length);
+    if (sink != nullptr) sink->point(uid, component, family, x, y, z, t, beta, length);
   }
 
   // stacking rule for a secondary: 1 track, 0 list only, -1 kill below threshold
@@ -267,6 +293,8 @@ class Tracking : public G4UserTrackingAction {
     state_.pdg = definition->GetPDGEncoding();
     state_.component = state_.uid < std::int64_t(state_.component_of.size())
                          ? state_.component_of[state_.uid] : 0;
+    state_.family = state_.uid < std::int64_t(state_.family_of.size())
+                      ? state_.family_of[state_.uid] : 0;
     state_.charged = definition->GetPDGCharge() != 0;
     state_.electron_cut = (state_.pdg == 11 && state_.settings.kill_below_threshold)
                             ? state_.threshold_e_MeV * MeV : -1.0;
@@ -375,7 +403,7 @@ class Engine {
 
   nb::tuple run(const std::vector<Shot>& shots, long seed, LightSink* sink,
                 std::vector<int> components, std::vector<int> decay_components,
-                bool record_tracks, int record_particles)
+                bool record_tracks, int record_particles, std::vector<int> families)
   {
     if (shots.empty()) throw std::invalid_argument("an event needs at least one primary");
     for (const Shot& shot : shots)
@@ -385,8 +413,10 @@ class Engine {
       throw std::invalid_argument("record_particles is 0 (all), 1 (primaries and daughters) or 2 (none)");
     if (components.empty()) components.assign(shots.size(), 0);
     if (decay_components.empty()) decay_components.assign(shots.size(), -1);
-    if (components.size() != shots.size() || decay_components.size() != shots.size())
-      throw std::invalid_argument("one light component and one decay component per primary");
+    if (families.empty()) families.assign(shots.size(), 0);
+    if (components.size() != shots.size() || decay_components.size() != shots.size()
+        || families.size() != shots.size())
+      throw std::invalid_argument("one light component, decay component and family flag per primary");
     if (sink != nullptr) {
       const int count = sink->plan().components;
       for (std::size_t i = 0; i < shots.size(); ++i)
@@ -394,12 +424,24 @@ class Engine {
             || count > 127)
           throw std::invalid_argument("light components outside the sink plan");
     }
+    // a family primary (a muon) has its light component to itself: no other
+    // primary and no decay product (its own included) shares it
+    for (std::size_t i = 0; i < shots.size(); ++i) {
+      if (!families[i]) continue;
+      if (sink == nullptr) throw std::invalid_argument("family flags need a light sink");
+      for (std::size_t j = 0; j < shots.size(); ++j)
+        if ((j != i && components[j] == components[i]) || decay_components[j] == components[i])
+          throw std::invalid_argument("a family primary needs a light component of its own: primary "
+                                      + std::to_string(j) + " or its decay products share component "
+                                      + std::to_string(components[i]));
+    }
     state_.shots = shots;
     state_.sink = sink;
     state_.record_tracks = record_tracks;
     state_.record_particles = record_particles;
     state_.primary_component = components;
     state_.decay_component = decay_components;
+    state_.family_primary.assign(families.begin(), families.end());
     state_.reset();
     G4Random::setTheSeed(seed);
     const std::clock_t start = std::clock();
@@ -542,6 +584,7 @@ SinkPlan sink_plan(const nb::dict& d)
   auto number = [&](const char* name) { return nb::cast<double>(d[name]); };
   auto count = [&](const char* name) { return nb::cast<int>(d[name]); };
   p.components = count("components");
+  p.soft_family_GeV = d.contains("soft_family_GeV") ? number("soft_family_GeV") : 0.0;
   p.reference_phase_index = number("reference_phase_index");
   p.max_phase = number("max_phase");
   p.light_per_m = number("light_per_m");
@@ -606,7 +649,7 @@ nb::dict sink_result(const LightSink& sink)
   const std::size_t K = p.components, n = p.n_om(), bins = p.n_bins;
   std::vector<double> charge, binned, skipped, earliest, light, ring_light;
   std::vector<std::int64_t> pairs, tested, steps, ring_steps;
-  nb::list keys, sums;
+  nb::list keys, sums, kept;
   for (const ComponentResult& r : sink.results()) {
     charge.insert(charge.end(), r.charge.begin(), r.charge.end());
     binned.insert(binned.end(), r.bins.begin(), r.bins.end());
@@ -621,6 +664,13 @@ nb::dict sink_result(const LightSink& sink)
     const std::size_t cells = r.cells.size();
     keys.append(numpy_copy(r.cells.keys().data(), {cells, std::size_t(CELL_KEYS)}));
     sums.append(numpy_copy(r.cells.sums().data(), {cells, std::size_t(CELL_SUMS)}));
+    // kept steps: x y z dx dy dz length c0 c2 beta t0 t1
+    std::vector<double> rows;
+    rows.reserve(12 * r.kept.size());
+    for (const SinkStep& e : r.kept)
+      rows.insert(rows.end(), {e.x, e.y, e.z, e.dx, e.dy, e.dz, e.length, e.c0, e.c2, e.beta,
+                               e.t0, e.t1});
+    kept.append(numpy_copy(rows.data(), {r.kept.size(), std::size_t(12)}));
   }
   nb::dict out;
   out["charge"] = numpy_copy(charge.data(), {K, n});
@@ -635,37 +685,39 @@ nb::dict sink_result(const LightSink& sink)
   out["ring_light"] = numpy_copy(ring_light.data(), {K});
   out["cell_key"] = keys;
   out["cell_sums"] = sums;
+  out["kept_steps"] = kept;
   return out;
 }
 
 // stored steps or stored vertices into a sink (tests, files written earlier)
 void sink_steps(LightSink& sink, DoubleArray start, DoubleArray direction, DoubleArray length,
                 DoubleArray c0, DoubleArray c2, DoubleArray beta, DoubleArray t0, DoubleArray t1,
-                IntArray component)
+                IntArray component, IntArray family)
 {
   const std::size_t n = length.size();
   if (start.size() != 3 * n || direction.size() != 3 * n || c0.size() != n || c2.size() != n
-      || beta.size() != n || t0.size() != n || t1.size() != n || component.size() != n)
+      || beta.size() != n || t0.size() != n || t1.size() != n || component.size() != n
+      || family.size() != n)
     throw std::invalid_argument("one row of every column per step");
   nb::gil_scoped_release release;
   for (std::size_t i = 0; i < n; ++i)
     sink.add(SinkStep{start.data()[3 * i], start.data()[3 * i + 1], start.data()[3 * i + 2],
                       direction.data()[3 * i], direction.data()[3 * i + 1], direction.data()[3 * i + 2],
                       length.data()[i], c0.data()[i], c2.data()[i], beta.data()[i], t0.data()[i],
-                      t1.data()[i], int(component.data()[i])});
+                      t1.data()[i], int(component.data()[i]), family.data()[i]});
 }
 
-void sink_points(LightSink& sink, IntArray uid, IntArray component, DoubleArray x, DoubleArray y,
-                 DoubleArray z, DoubleArray t, DoubleArray beta, DoubleArray step_length)
+void sink_points(LightSink& sink, IntArray uid, IntArray component, IntArray family, DoubleArray x,
+                 DoubleArray y, DoubleArray z, DoubleArray t, DoubleArray beta, DoubleArray step_length)
 {
   const std::size_t n = uid.size();
-  if (component.size() != n || x.size() != n || y.size() != n || z.size() != n || t.size() != n
-      || beta.size() != n || step_length.size() != n)
+  if (component.size() != n || family.size() != n || x.size() != n || y.size() != n || z.size() != n
+      || t.size() != n || beta.size() != n || step_length.size() != n)
     throw std::invalid_argument("one row of every column per vertex");
   nb::gil_scoped_release release;
   for (std::size_t i = 0; i < n; ++i)
-    sink.point(uid.data()[i], int(component.data()[i]), x.data()[i], y.data()[i], z.data()[i],
-               t.data()[i], beta.data()[i], step_length.data()[i]);
+    sink.point(uid.data()[i], int(component.data()[i]), family.data()[i], x.data()[i], y.data()[i],
+               z.data()[i], t.data()[i], beta.data()[i], step_length.data()[i]);
 }
 
 }  // namespace lhg4
@@ -675,6 +727,7 @@ NB_MODULE(_core, module)
   using namespace lhg4;
   nb::set_leak_warnings(false);
   module.attr("geant4_version") = std::string(G4Version);
+  module.attr("SOFT_FAMILY") = SOFT_FAMILY;
 
   nb::class_<Settings>(module, "Settings")
     .def(nb::init<>())
@@ -705,8 +758,8 @@ NB_MODULE(_core, module)
     .def("reset", [](LightSink& s) { nb::gil_scoped_release r; s.reset(); })
     .def("finish", [](LightSink& s) { nb::gil_scoped_release r; s.finish(); })
     .def("add_steps", &sink_steps, "start"_a, "direction"_a, "length"_a, "c0"_a, "c2"_a,
-         "beta"_a, "t0"_a, "t1"_a, "component"_a)
-    .def("add_points", &sink_points, "uid"_a, "component"_a, "x"_a, "y"_a, "z"_a, "t"_a,
+         "beta"_a, "t0"_a, "t1"_a, "component"_a, "family"_a)
+    .def("add_points", &sink_points, "uid"_a, "component"_a, "family"_a, "x"_a, "y"_a, "z"_a, "t"_a,
          "beta"_a, "step_length"_a)
     .def("result", &sink_result)
     .def_prop_ro("threads", &LightSink::threads)
@@ -717,7 +770,7 @@ NB_MODULE(_core, module)
          "decayer"_a = nb::none(), "external_decays"_a = std::vector<int>())
     .def("run", &Engine::run, "shots"_a, "seed"_a, "sink"_a.none() = nb::none(),
          "components"_a = std::vector<int>(), "decay_components"_a = std::vector<int>(),
-         "record_tracks"_a = true, "record_particles"_a = 0)
+         "record_tracks"_a = true, "record_particles"_a = 0, "families"_a = std::vector<int>())
     .def("energy_cuts_MeV", &Engine::energy_cuts_MeV)
     .def("particle_properties", &Engine::particle_properties, "pdgid"_a)
     .def("decayer_counts", &Engine::decayer_counts)

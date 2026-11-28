@@ -331,6 +331,7 @@ void cell_of(const SinkPlan& p, const SinkStep& e, std::int64_t* key, double* va
   key[4] = azimuth;
   key[5] = std::int64_t(std::floor(inverse_beta / p.cell_size[3]));
   key[6] = std::int64_t(std::floor(delay / p.cell_size[4]));
+  key[7] = e.family;
   const double w = e.c0;
   values[0] = w;
   values[1] = e.c2;
@@ -457,8 +458,8 @@ void LightSink::reset()
   have_last_ = false;
 }
 
-void LightSink::point(std::int64_t uid, int component, double x, double y, double z, double t,
-                      double beta, double step_length)
+void LightSink::point(std::int64_t uid, int component, std::int64_t family, double x, double y,
+                      double z, double t, double beta, double step_length)
 {
   if (have_last_ && uid == last_uid_) {
     const double cx = x - last_[0], cy = y - last_[1], cz = z - last_[2];
@@ -467,7 +468,7 @@ void LightSink::point(std::int64_t uid, int component, double x, double y, doubl
     if (length > 0 && step_length > 0 && b * plan_.reference_phase_index > 1) {
       const double c0 = plan_.light_per_m * step_length;
       add(SinkStep{last_[0], last_[1], last_[2], cx / length, cy / length, cz / length, length,
-                   c0, -c0 / (b * b), b, last_[3], t, component});
+                   c0, -c0 / (b * b), b, last_[3], t, component, family});
     }
   }
   have_last_ = true;
@@ -490,6 +491,7 @@ void LightSink::add(const SinkStep& step)
     r.ring_steps += 1;
     r.ring_light += step.c0;
   }
+  if (step.family < 0) r.kept.push_back(step);
   filling_.push_back(step);
   if (filling_.size() >= block_size) submit();
 }
@@ -524,7 +526,7 @@ void LightSink::process(std::vector<SinkStep>& block)
     std::int64_t key[CELL_KEYS];
     double values[CELL_SUMS];
     for (const SinkStep& e : block) {
-      if (!(e.beta * p.max_phase > 1)) continue;
+      if (!(e.beta * p.max_phase > 1) || e.family < 0) continue;
       cell_of(p, e, key, values);
       results_[e.component].cells.add(key, values);
     }

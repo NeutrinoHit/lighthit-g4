@@ -184,7 +184,7 @@ generator together with the tau.
 
 ## Light without the steps
 
-For LightHit's shower route a run can keep only the light of its steps: a
+For LightHit's shower and muon routes a run can keep only the light of its steps: a
 `LightSink` receives every charged step and keeps, per light component and
 per OM, the direct light (order 0), the earliest arrival and the sums of the
 finest emission cells; the steps themselves are not stored. The plan (OM
@@ -212,6 +212,26 @@ worker threads while Geant4 runs; the result does not depend on the number of
 threads. The sink computes what `lighthit.streamed.stream_elements` computes
 from the stored steps (tested on the same Geant4 event).
 
+A muon for the muon route: `families=[True]` for it (one flag per primary).
+The sink then keeps the muon's own steps (`event.light["kept_steps"]`) and
+labels the cells of every descendant by the daughter of the muon it descends
+from. Daughters that are e± or γ below `soft_family_GeV` of the plan (0.1 GeV
+of total energy), made neither in a nuclear process nor in a decay, share one
+family (`SOFT_FAMILY`, the soft halo along the track); the muon needs a light
+component of its own. `streamed_sources` turns that component into a muon
+source:
+
+```python
+from lighthit.streamed import streamed_sources
+
+plan = StreamPlan.of(transport.muon_route().kernel, vertex, axis=direction)
+sink = LightSink(plan)
+event = sim.run([Primary(13, 10000.0, vertex, direction)], light=sink, families=[True],
+                tracks=False, particles="primaries")
+(muon,) = streamed_sources(plan, event.light, muons={0: (event.particles, 1)})
+response = transport([SourceComponent("muon", muon)])
+```
+
 A pseudo ν_τ CC event of 200 TeV (95 million charged steps, three light
 components, 64-core Linux machine): 387 s with the sink and a peak of 17 GB
 (43 million finest cells), against 509 s and a 17.8 GB file with the steps;
@@ -235,7 +255,9 @@ the geant4_pybind version give identical events. Light sink (needs LightHit):
 against `lighthit.streamed.stream_elements` on the same steps, stored and from
 a Geant4 run with three light components (step, pair and cell counts equal,
 charges and bins within 1e-10), independent of threads and block size, and
-the same light without steps and particle table.
+the same light without steps and particle table; a Geant4 muon with families
+(the kept muon steps and the family cells against the reference with the
+family table of `lighthit.streamed.particle_ancestry`).
 
 ## Speed
 

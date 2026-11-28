@@ -14,6 +14,15 @@ from lighthit.streamed import StreamPlan, stream_elements  # noqa: E402
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
+
+def child_env():
+    """Environment of a Geant4 run in its own process: src/ first, unless
+    LIGHTHIT_G4_INSTALLED=1 tests the installed package (a wheel)."""
+    env = dict(os.environ)
+    if not env.get("LIGHTHIT_G4_INSTALLED"):
+        env["PYTHONPATH"] = os.pathsep.join([str(SRC), env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
+    return env
+
 KERNEL = '''
 import numpy as np
 import lighthit as lh
@@ -113,8 +122,7 @@ print(len(event.tracks), len(lean.tracks), len(event.particles), len(lean.partic
 
 def test_geant4_steps_into_the_sink_equal_lighthit_on_the_written_tracks(tmp_path):
     out = tmp_path / "event.h5"
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join([str(SRC), env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
+    env = child_env()
     run = subprocess.run([sys.executable, "-c", GEANT4, str(out)], env=env, capture_output=True,
                          text=True)
     assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
@@ -145,3 +153,72 @@ def test_geant4_steps_into_the_sink_equal_lighthit_on_the_written_tracks(tmp_pat
     assert np.all(got["steps"] > 0)
     # the same event without keeping steps or the particle table: the same light
     np.testing.assert_array_equal(np.load(str(out) + ".lean.npy"), got["charge"])
+
+
+MUON = KERNEL + '''
+import sys
+import numpy as np
+from lighthit_g4 import Config, LightSink, Primary, Simulation, Writer
+from lighthit.streamed import StreamPlan
+
+out = sys.argv[1]
+vertex = (2.0, -3.0, 80.0)
+direction = (0.1, -0.05, -0.99)
+sim = Simulation(Config(center_m=vertex, water_radius_m=200.0, water_height_m=400.0))
+plan = StreamPlan.of(kernel(), vertex, axis=direction, components=2)
+sink = LightSink(plan, threads=3, block=4000)
+primaries = [Primary(13, 40.0, vertex, direction), Primary(11, 2.0, vertex, direction)]
+for shared in (dict(components=[0, 0]), dict(components=[0, 1], decay_components=[None, 0]),
+               dict(components=[0, 1], decay_components=[0, None])):
+    try:
+        sim.run(primaries, seed=7, light=sink, families=[True, False], **shared)
+    except ValueError as error:
+        assert "component of its own" in str(error), error
+    else:
+        raise SystemExit(f"a shared family component was accepted: {shared}")
+event = sim.run(primaries, seed=7, light=sink, components=[0, 1], families=np.array([True, False]))
+with Writer(out, sim) as w:
+    w.write(event)
+light = event.light
+np.savez(out + ".npz", **{k: v for k, v in light.items() if k not in ("cell_key", "cell_sums", "kept_steps")},
+         **{f"{name}_{k}": v for name in ("cell_key", "cell_sums", "kept_steps")
+            for k, v in enumerate(light[name])})
+'''
+
+
+def test_muon_families_in_the_sink_equal_lighthit_on_the_written_tracks(tmp_path):
+    out = tmp_path / "muon.h5"
+    env = child_env()
+    run = subprocess.run([sys.executable, "-c", MUON, str(out)], env=env, capture_output=True,
+                         text=True)
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    from lighthit.sources import G4Shower
+    from lighthit.streamed import (SOFT_FAMILY, particle_ancestry, stream_families, streamed_sources,
+                                   StreamedMuon)
+    from lighthit_g4 import read_event
+    saved = np.load(str(out) + ".npz")
+    got = {k: saved[k] for k in saved.files if not k.startswith(("cell_", "kept_"))}
+    for name in ("cell_key", "cell_sums", "kept_steps"):
+        got[name] = [saved[f"{name}_{k}"] for k in range(2)]
+    event = read_event(out, 0)
+    steps = replace(G4Shower.from_hdf5(out, 0).elements, cone_model="spectral")
+    ancestry = particle_ancestry(event.particles, steps.uid, 1)
+    family = stream_families(event.particles, steps.uid, 1)
+    component = np.where(ancestry["element_family"] >= 0, 0, 1)
+    assert np.all(family[component == 1] == 0) and np.any(family == SOFT_FAMILY)
+    vertex, direction = (2.0, -3.0, 80.0), (0.1, -0.05, -0.99)
+    plan = StreamPlan.of(kernel(), vertex, axis=direction, components=2)
+    ref = stream_elements(plan, steps, component, family)
+    compare(got, ref, rtol=1e-10)
+    np.testing.assert_allclose(got["kept_steps"][0], ref["kept_steps"][0], rtol=1e-12, atol=1e-12)
+    assert len(got["kept_steps"][0]) == np.count_nonzero(steps.uid == 1) and len(got["kept_steps"][1]) == 0
+    assert np.all(got["cell_key"][0][:, 7] > 1) and np.all(got["cell_key"][1][:, 7] == 0)
+    assert np.any(got["cell_key"][0][:, 7] == SOFT_FAMILY)
+    assert np.any((got["cell_key"][0][:, 7] > 1) & (got["cell_key"][0][:, 7] != SOFT_FAMILY))
+    muon, shower = streamed_sources(plan, got, muons={0: (event.particles, 1)})
+    assert isinstance(muon, StreamedMuon) and not isinstance(shower, StreamedMuon)
+    assert np.count_nonzero(muon.elements.uid == 1) == len(got["kept_steps"][0])
+    assert set(np.unique(muon.ancestry["element_family"])) <= set(muon.ancestry["uid"]) | {1}
+    soft = muon.ancestry["uid"] == SOFT_FAMILY
+    assert soft.sum() == 1 and muon.ancestry["energy_GeV"][soft] == 0.0
+    np.testing.assert_array_equal(muon.ancestry["start_m"][soft][0], got["kept_steps"][0][0, :3])

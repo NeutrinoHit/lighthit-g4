@@ -17,7 +17,7 @@ dynamic = ["version"]
 [project.optional-dependencies]
 pythia = ["pythia8mc>=8.318"]
 geant4_pybind = ["geant4_pybind>=0.1.3"]
-lighthit = ["lighthit>=0.3.0a9"]
+lighthit = ["lighthit>=0.3.0a11"]
 test = ["pytest>=8", "particle>=0.24"]
 
 [project.scripts]
