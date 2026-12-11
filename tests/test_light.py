@@ -61,7 +61,13 @@ def compare(got, ref, rtol=1e-11):
         ka, kb = got["cell_key"][k], ref["cell_key"][k]
         oa, ob = np.lexsort(ka.T[::-1]), np.lexsort(kb.T[::-1])
         np.testing.assert_array_equal(ka[oa], kb[ob])
-        np.testing.assert_allclose(got["cell_sums"][k][oa], ref["cell_sums"][k][ob], rtol=1e-12, atol=1e-300)
+        sa, sb = got["cell_sums"][k][oa], ref["cell_sums"][k][ob]
+        np.testing.assert_allclose(sa[:, :11], sb[:, :11], rtol=1e-12, atol=1e-300)
+        # direction moments: the spread inside a step follows 1 - s/t, which carries the
+        # rounding of the chord length (1e-16 / (1 - s/t)); compare them to the cell's light
+        light = np.abs(sb[:, :1])
+        excess = np.abs(sa[:, 11:] - sb[:, 11:]) / (light + 1e-300)
+        assert excess.max(initial=0.0) <= 1e-12, excess.max()
 
 
 def test_sink_equals_lighthit_and_does_not_depend_on_threads_or_blocks():

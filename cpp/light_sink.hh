@@ -23,6 +23,7 @@
 #pragma once
 
 #include <array>
+#include <limits>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -51,6 +52,18 @@ struct SinkPlan {
   int chunks = 16;
   std::vector<double> s_cx, s_cy, s_dev, om_z;
   std::vector<std::int64_t> s_start, s_count, om_order;
+  // steps with a spread direction (lighthit.direct_ring._smeared_pair)
+  std::vector<double> band;             // (band_rows, band_cols)
+  int band_cols = 0;
+  double band_y0 = 0, band_dly = 0, band_xo = 0, band_y1 = 0;
+  double spread_switch = 0, spread_sigmas = 0, band_sigma = 0;
+  double spread_peak_margin = 0, spread_shared_ratio = 0, cap_mid_y = 0;
+  // the spread inside a step (lighthit.g4_source.StepSpread)
+  double spread_base = 0, spread_slope = 0, spread_onset = 0, spread_decades = 0;
+  std::vector<double> spread_x, spread_w, cap0_x, cap0_w, cap2_x, cap2_w, cap6_x, cap6_w;
+  std::vector<double> sub_n, sub_vg, sub_ln0, sub_ln2;   // sub_ln0: (bands + 1, sub_cols)
+  int sub_cols = 0;
+  double sub_dr = 0;
   std::array<double, 3> centre{}, axis{}, u{}, v{};
   double delay_origin = 0;
   std::array<double, 5> cell_size{};   // axial m, transverse m, angle rad, 1/beta, delay ns
@@ -63,6 +76,7 @@ struct SinkStep {
   double x, y, z, dx, dy, dz, length, c0, c2, beta, t0, t1;
   int component;
   std::int64_t family = 0;
+  double kappa = std::numeric_limits<double>::infinity();   // vMF concentration of the direction
 };
 
 struct SinkChunk;

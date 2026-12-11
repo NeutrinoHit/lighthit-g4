@@ -18,6 +18,82 @@ namespace {
 constexpr double C_M_PER_NS = 0.299792458;
 constexpr double PI = 3.141592653589793;
 
+// Gauss-Legendre nodes and weights on [0, 1] (16 points), as numpy.polynomial.legendre.leggauss(16)
+constexpr double STEP_NODES[16] = {0.005299532504175031, 0.0277124884633837, 0.06718439880608418, 0.12229779582249845, 0.19106187779867811, 0.2709916111713863, 0.35919822461037054, 0.4524937450811813, 0.5475062549188188, 0.6408017753896295, 0.7290083888286136, 0.8089381222013219, 0.8777022041775016, 0.9328156011939158, 0.9722875115366163, 0.994700467495825};
+constexpr double STEP_WEIGHTS[16] = {0.013576229705877027, 0.031126761969323805, 0.0475792558412465, 0.06231448562776697, 0.07479799440828833, 0.08457825969750131, 0.0913017075224618, 0.09472530522753429, 0.09472530522753429, 0.0913017075224618, 0.08457825969750131, 0.07479799440828833, 0.06231448562776697, 0.0475792558412465, 0.031126761969323805, 0.013576229705877027};
+
+double lorentz(double beta)
+{
+  return 1.0 / std::sqrt(std::max((1.0 - beta) * (1.0 + beta), 1e-300));
+}
+
+// where the cone's direction density is sampled for its peak, in spread sigmas about the cone
+// (lighthit._direct_ring_numba.PEAK_SAMPLES_SIGMA)
+constexpr double PEAK_SAMPLES_SIGMA[7] = {-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0};
+
+// Spread of the direction inside a step, as lighthit.g4_source.StepSpread (its numbers come
+// with the plan): 1 - r' = f(u) u, u = 1 - s/t, f = base + slope clip(log10(u/onset)/decades, 0, 1)
+double step_spread(double chord_over_path, const SinkPlan& p)
+{
+  const double u = std::min(std::max(1.0 - chord_over_path, 0.0), 1.0);
+  if (!(u > 0)) return 0.0;
+  const double x = std::min(std::max(std::log10(u / p.spread_onset) / p.spread_decades, 0.0), 1.0);
+  return (p.spread_base + p.spread_slope * x) * u;
+}
+
+// kappa of the von Mises-Fisher distribution with mean resultant 1 - spread, as
+// lighthit.vmf.kappa_of_spread (the same Newton iterations; inf for zero spread)
+double vmf_kappa(double spread)
+{
+  constexpr double rtol = 1e-13;
+  constexpr int max_iterations = 100;
+  if (!(spread > 0)) return std::numeric_limits<double>::infinity();
+  const double r = 1.0 - spread;
+  double k = r * (3.0 - r * r) / (spread * (1.0 + r));
+  for (int i = 0; i < max_iterations; ++i) {
+    const double e = std::exp(-2.0 * k), em = std::expm1(-2.0 * k);
+    const double g = 1.0 / k - 2.0 * e / -em - spread;
+    const double dg = -1.0 / (k * k) + 4.0 * e / (em * em);
+    const double step = g / dg;
+    k = std::max(k - step, 0.5 * k);
+    if (std::abs(step) <= rtol * k) return k;
+  }
+  throw std::runtime_error("vmf_kappa did not converge");
+}
+
+// mean resultant and transverse second moment of vMF(kappa), as lighthit.vmf.moments
+void vmf_moments(double kappa, double& r, double& b)
+{
+  if (!std::isfinite(kappa)) {
+    r = 1.0;
+    b = 0.0;
+    return;
+  }
+  r = 1.0 / std::tanh(kappa) - 1.0 / kappa;
+  b = r / kappa;
+}
+
+// Frank-Tamm light of a step, as lighthit.g4_source.step_light: gamma linear in the true
+// path between the vertices, radiating while beta * n > 1. Sets the radiating path and the
+// mean of 1/beta^2 over it (path 0 and mean 1 when the start is below the threshold).
+void step_light(double beta_before, double beta_after, double true_path, double n, double& path,
+                double& mean)
+{
+  const double g0 = lorentz(beta_before), g1 = lorentz(beta_after);
+  const double gs = 1.0 / std::sqrt(1.0 - 1.0 / (n * n));
+  const double frac = g1 >= gs ? 1.0 : (g0 <= gs ? 0.0 : (g0 - gs) / (g0 - g1));
+  path = true_path * frac;
+  mean = 1.0;
+  if (!(path > 0)) return;
+  const double ge = g0 + (g1 - g0) * frac;
+  double sum = 0.0;
+  for (int k = 0; k < 16; ++k) {
+    const double gamma = g0 + (ge - g0) * STEP_NODES[k];
+    sum += 1.0 / (1.0 - 1.0 / (gamma * gamma)) * STEP_WEIGHTS[k];
+  }
+  mean = sum;
+}
+
 double lambda_of_n(const std::vector<double>& n_t, double lam0, double dlam, double value)
 {
   if (value >= n_t[0]) return lam0;
@@ -47,9 +123,11 @@ int add_range(const SinkPlan& p, std::int64_t i0, std::int64_t m, double z0, dou
 
 // OMs of the strings crossed by the cone band [th_min, th_max] (widened per string)
 int candidates(const SinkPlan& p, double sx, double sy, double sz, double dx, double dy, double dz,
-               double th_min, double th_max, std::int64_t* cand)
+               double th_min, double th_max, std::int64_t* cand,
+               double r_cut = std::numeric_limits<double>::infinity())
 {
   const double R = p.R;
+  const bool cut = r_cut < std::numeric_limits<double>::infinity();
   int nc = 0;
   double pts[6];
   for (std::size_t s = 0; s < p.s_cx.size(); ++s) {
@@ -57,16 +135,26 @@ int candidates(const SinkPlan& p, double sx, double sy, double sz, double dx, do
     const double a = p.s_cx[s] - sx, b = p.s_cy[s] - sy;
     const double h = std::sqrt(a * a + b * b);
     const double dev = p.s_dev[s];
+    if (cut && h - dev > r_cut) continue;
     if (h <= dev + R + 1.0) {
-      for (std::int64_t t = 0; t < m; ++t) cand[nc++] = p.om_order[i0 + t];
+      if (cut) {
+        nc = add_range(p, i0, m, sz - r_cut, sz + r_cut, cand, nc);
+      } else {
+        for (std::int64_t t = 0; t < m; ++t) cand[nc++] = p.om_order[i0 + t];
+      }
       continue;
     }
     const double delta = std::asin(std::min(1.0, (R + dev) / (h - dev)));
     const double c_hi = std::cos(std::max(th_min - delta, 0.0));
     const double c_lo = std::cos(std::min(th_max + delta, PI));
     const double k = a * dx + b * dy;
-    const double zlo = p.om_z[i0] - sz - 1.0;
-    const double zhi = p.om_z[i0 + m - 1] - sz + 1.0;
+    double zlo = p.om_z[i0] - sz - 1.0;
+    double zhi = p.om_z[i0 + m - 1] - sz + 1.0;
+    if (cut) {
+      zlo = std::max(zlo, -r_cut);
+      zhi = std::min(zhi, r_cut);
+      if (zhi <= zlo) continue;
+    }
     int npt = 2;
     pts[0] = zlo;
     pts[1] = zhi;
@@ -123,6 +211,232 @@ int candidates(const SinkPlan& p, double sx, double sy, double sz, double dx, do
   return nc;
 }
 
+// exp(-z) I0(z), z >= 0 (lighthit._direct_ring_numba._i0e)
+double i0e(double z)
+{
+  if (z <= 15.0) {
+    double term = 1.0, total = 1.0;
+    const double q = 0.25 * z * z;
+    for (int k = 1;; ++k) {
+      term *= q / (double(k) * double(k));
+      total += term;
+      if (term < 1e-17 * total) break;
+    }
+    return total * std::exp(-z);
+  }
+  double a = 1.0, total = 1.0;
+  for (int k = 1; k < 12; ++k) {
+    a *= (2.0 * k - 1.0) * (2.0 * k - 1.0) / (8.0 * k * z);
+    total += a;
+  }
+  return total / std::sqrt(2.0 * PI * z);
+}
+
+// photon direction density of a cone theta about a vMF(kappa) direction, at angle alpha
+double vmf_ring(double kappa, double alpha, double theta)
+{
+  const double z = kappa * std::sin(alpha) * std::sin(theta);
+  const double lead = kappa / (2.0 * PI * (-std::expm1(-2.0 * kappa)));
+  return lead * std::exp(-kappa * (1.0 - std::cos(alpha - theta))) * i0e(z);
+}
+
+// mean of vmf_ring over the cap of angular radius rho (lighthit._direct_ring_numba._vmf_ring_cap)
+double vmf_ring_cap(double kappa, double alpha, double theta, double rho, const std::vector<double>& cap_x,
+                    const std::vector<double>& cap_w)
+{
+  const std::size_t m = cap_x.size();
+  if (m == 0) return vmf_ring(kappa, alpha, theta);
+  const double ca = std::cos(alpha), sa = std::sin(alpha);
+  double total = 0.0;
+  for (std::size_t i = 0; i < m; ++i) {
+    const double a = rho * std::sqrt(0.5 * (cap_x[i] + 1.0));
+    const double cos_a = std::cos(a), sin_a = std::sin(a);
+    for (std::size_t jb = 0; jb < 2 * m; ++jb) {
+      const double b = 2.0 * PI * (double(jb) + 0.5) / double(2 * m);
+      const double cpsi = std::min(std::max(ca * cos_a + sa * sin_a * std::cos(b), -1.0), 1.0);
+      total += 0.5 * cap_w[i] / double(2 * m) * vmf_ring(kappa, std::acos(cpsi), theta);
+    }
+  }
+  return total;
+}
+
+// the semicircle convolved with a Gaussian, from the band table (_semi_band)
+double semi_band(const SinkPlan& p, double x, double y)
+{
+  x = std::abs(x);
+  if (y < p.band_y0) return x < 1.0 ? std::sqrt(1.0 - x * x) : 0.0;
+  const int rows = int(p.band.size()) / p.band_cols, cols = p.band_cols;
+  const double fr = std::log(y / p.band_y0) / p.band_dly;
+  const int i = std::min(int(fr), rows - 2);
+  const double u = std::min(fr - double(i), 1.0);
+  double out = 0.0;
+  for (int k = 0; k < 2; ++k) {
+    const double yk = p.band_y0 * std::exp(double(i + k) * p.band_dly);
+    const double fc = x / (1.0 + p.band_xo * yk) * double(cols - 1);
+    const int j = int(fc);
+    if (j >= cols - 1) continue;
+    const double v = fc - double(j);
+    const double* row = p.band.data() + std::size_t(i + k) * cols;
+    const double val = row[j] + v * (row[j + 1] - row[j]);
+    out += val * (k == 1 ? u : 1.0 - u);
+  }
+  return out;
+}
+
+// row k of a table on the grid j dr, linear in r (0 beyond its end) (_ln_table)
+double sub_table(const std::vector<double>& table, int cols, double dr, double r, int k)
+{
+  const double f = r / dr;
+  const int j = int(f);
+  if (j >= cols - 1) return 0.0;
+  const double u = f - double(j);
+  const double* row = table.data() + std::size_t(k) * cols;
+  return row[j] + u * (row[j + 1] - row[j]);
+}
+
+// the time bins of one contribution (the light enters the sphere at depth 2s/R^2)
+inline void add_bins(const SinkPlan& p, double* row, double val, double te, double r, double vg, std::int64_t j)
+{
+  const double t_c = te + r / vg - p.origins[j] - p.edge0;
+  const std::int64_t ib = std::int64_t(std::floor(t_c / p.bin_w));
+  double early = 0.0;
+  if (t_c - p.R / vg < double(ib) * p.bin_w) {
+    const double s_e = (t_c - double(ib) * p.bin_w) * vg / p.R;
+    early = 1.0 - s_e * s_e;
+  }
+  if (0 <= ib && ib < p.n_bins) row[ib] += val * (1.0 - early);
+  if (0 <= ib - 1 && ib - 1 < p.n_bins) row[ib - 1] += val * early;
+}
+
+// one step piece with a spread direction at one OM (_smeared_pair); 1 when evaluated
+int smeared_pair(const SinkPlan& p, std::int64_t j, double r, double alpha, double rho, double pref,
+                 double b, double sg, double kap, double w0, double w2, double te, double p_max,
+                 double* q, double* row, double* skipped)
+{
+  const std::int64_t last = std::int64_t(p.n.size()) - 2;
+  const double y = sg / rho;
+  const bool wide = y >= p.spread_switch, mid = y >= p.cap_mid_y;
+  const std::vector<double>& cap_x = wide ? p.cap0_x : (mid ? p.cap2_x : p.cap6_x);
+  const std::vector<double>& cap_w = wide ? p.cap0_w : (mid ? p.cap2_w : p.cap6_w);
+  const int nsub = int(p.sub_n.size());
+  if ((sg > p.band_sigma || y >= p.band_y1) && b * p.n_min > 1.0) {
+    const double light0 = sub_table(p.sub_ln0, p.sub_cols, p.sub_dr, r, nsub);
+    const double th_lo = std::acos(1.0 / (b * p.sub_n[0]));
+    const double th_hi = std::acos(1.0 / (b * p.sub_n[nsub - 1]));
+    if (p.pair_tol > 0.0) {
+      double gap = std::max(std::max(std::max(th_lo, th_hi) - alpha, alpha - std::min(th_lo, th_hi)), 0.0);
+      gap = std::max(gap - rho - 0.5 * std::abs(th_hi - th_lo), 0.0);
+      const double lead = kap / (2.0 * PI * (-std::expm1(-2.0 * kap)));
+      const double p_up = std::min(lead * std::exp(-kap * (1.0 - std::cos(gap))), p_max);
+      const double bound = pref * PI * PI * rho * rho * p_up * w0 * light0;
+      if (bound < p.pair_tol) {
+        skipped[j] += bound;
+        return 0;
+      }
+    }
+    const bool shared = sg > p.spread_shared_ratio * std::abs(th_hi - th_lo);
+    double pshared = 0.0;
+    if (shared) pshared = vmf_ring_cap(kap, alpha, 0.5 * (th_lo + th_hi), rho, cap_x, cap_w);
+    double total = 0.0;
+    for (int k = 0; k < nsub; ++k) {
+      const double pbar = shared ? pshared
+                                 : vmf_ring_cap(kap, alpha, std::acos(1.0 / (b * p.sub_n[k])), rho, cap_x, cap_w);
+      const double val = pref * PI * PI * rho * rho * pbar
+                         * (w0 * sub_table(p.sub_ln0, p.sub_cols, p.sub_dr, r, k)
+                            + w2 * sub_table(p.sub_ln2, p.sub_cols, p.sub_dr, r, k));
+      if (val <= 0.0) continue;
+      total += val;
+      add_bins(p, row, val, te, r, p.sub_vg[k], j);
+    }
+    q[j] += total;
+    return 1;
+  }
+  const bool exact = sg > p.band_sigma || y >= p.band_y1;
+  double la, lb;
+  std::vector<double> brk;
+  brk.reserve(p.knots.size() + 6);
+  if (exact) {
+    la = p.lam0;
+    lb = lambda_of_n(p.n, p.lam0, p.dlam, 1.0 / b);
+    if (lb <= la) return 0;
+    if (p.pair_tol > 0.0) {
+      const double bound = pref * PI * PI * rho * rho * p_max * w0 * p.spec_max * std::exp(-p.mu_min * r) * (lb - la);
+      if (bound < p.pair_tol) {
+        skipped[j] += bound;
+        return 0;
+      }
+    }
+    brk.push_back(la);
+  } else {
+    const double a_hi = std::min(alpha + rho + p.spread_sigmas * sg, 0.5 * PI - 1e-9);
+    const double a_lo = std::max(alpha - rho - p.spread_sigmas * sg, 0.0);
+    la = lambda_of_n(p.n, p.lam0, p.dlam, 1.0 / (b * std::cos(a_hi)));
+    lb = lambda_of_n(p.n, p.lam0, p.dlam, 1.0 / (b * std::cos(a_lo)));
+    if (lb <= la) return 0;
+    if (p.pair_tol > 0.0) {
+      const double bound = pref * rho * w0 * p.spec_max * std::exp(-p.mu_min * r) / std::sin(std::max(a_lo, 1e-3))
+                           * (lb - la);
+      if (bound < p.pair_tol) {
+        skipped[j] += bound;
+        return 0;
+      }
+    }
+    brk.push_back(la);
+    for (double edge : {alpha - rho, alpha + rho}) {
+      if (0.0 < edge && edge < 0.5 * PI) {
+        const double le = lambda_of_n(p.n, p.lam0, p.dlam, 1.0 / (b * std::cos(edge)));
+        if (la < le && le < lb) brk.push_back(le);
+      }
+    }
+  }
+  for (double knot : p.knots)
+    if (la < knot && knot < lb) brk.push_back(knot);
+  brk.push_back(lb);
+  for (std::size_t x = 1; x < brk.size(); ++x) {   // insertion sort, as the numba kernel
+    const double v = brk[x];
+    std::size_t z = x;
+    while (z > 0 && brk[z - 1] > v) {
+      brk[z] = brk[z - 1];
+      --z;
+    }
+    brk[z] = v;
+  }
+  double total = 0.0;
+  for (std::size_t piece = 0; piece + 1 < brk.size(); ++piece) {
+    const double p0 = brk[piece], p1 = brk[piece + 1], span = p1 - p0;
+    if (span <= 0.0) continue;
+    const std::size_t nk = exact ? p.spread_x.size() : p.end_x.size();
+    for (std::size_t k = 0; k < nk; ++k) {
+      double lam, jac;
+      if (exact) {
+        lam = p0 + span * 0.5 * (p.spread_x[k] + 1.0);
+        jac = span * 0.5 * p.spread_w[k];
+      } else {
+        const double s = 0.5 * (p.end_x[k] + 1.0);
+        lam = p0 + span * 0.5 * (1.0 - std::cos(PI * s));
+        jac = span * 0.25 * PI * std::sin(PI * s) * p.end_w[k];
+      }
+      const double fi = (lam - p.lam0) / p.dlam;
+      const std::int64_t ii = std::min(std::int64_t(fi), last);
+      const double tt = fi - double(ii);
+      const double n = p.n[ii] + tt * (p.n[ii + 1] - p.n[ii]);
+      const double cth = 1.0 / (b * n);
+      if (cth >= 1.0) continue;
+      const double theta = std::acos(cth);
+      const double shape = exact ? PI * PI * rho * rho * vmf_ring_cap(kap, alpha, theta, rho, cap_x, cap_w)
+                                 : rho * semi_band(p, (theta - alpha) / rho, y) / std::sqrt(1.0 - cth * cth);
+      if (shape <= 0.0) continue;
+      const double mu = p.mu[ii] + tt * (p.mu[ii + 1] - p.mu[ii]);
+      const double eg = p.eg[ii] + tt * (p.eg[ii + 1] - p.eg[ii]);
+      const double val = (w0 + w2 / (n * n)) / (lam * lam) * eg * std::exp(-mu * r) * shape * jac * pref;
+      total += val;
+      add_bins(p, row, val, te, r, C_M_PER_NS / (p.ng[ii] + tt * (p.ng[ii + 1] - p.ng[ii])), j);
+    }
+  }
+  q[j] += total;
+  return 1;
+}
+
 }  // namespace
 
 // accumulators of one chunk: only the touched (component, OM) rows are reduced and cleared
@@ -175,8 +489,49 @@ void ring_step(const SinkPlan& p, const SinkStep& e, SinkChunk& ch)
   const int n_om = p.n_om();
   const double b = e.beta;
   if (b * p.n_max <= 1.0) return;
-  const double th_max = std::acos(1.0 / (b * p.n_max));
-  const double th_min = std::acos(std::min(1.0 / (b * p.n_min), 1.0));
+  double th_max = std::acos(1.0 / (b * p.n_max));
+  double th_min = std::acos(std::min(1.0 / (b * p.n_min), 1.0));
+  // a spread direction (vMF kappa): a wider band, cut where no pair can reach pair_tol
+  double resultant = 1.0, moment = 0.0;
+  vmf_moments(e.kappa, resultant, moment);
+  const double sg = std::isfinite(e.kappa) ? std::sqrt(moment) : 0.0;
+  const double kap = std::isfinite(e.kappa) ? e.kappa : 0.0;
+  double p_max = 0.0, r_cut = std::numeric_limits<double>::infinity();
+  if (sg > 0.0) {
+    const double th_mid = 0.5 * (th_min + th_max);
+    for (double frac : PEAK_SAMPLES_SIGMA)
+      p_max = std::max(p_max, vmf_ring(kap, std::min(std::max(th_mid + frac * sg, 0.0), PI), th_mid));
+    p_max = std::min(p.spread_peak_margin * p_max, kap / (2.0 * PI * (-std::expm1(-2.0 * kap))));
+    th_min = std::max(th_min - p.spread_sigmas * sg, 0.0);
+    th_max = std::min(th_max + p.spread_sigmas * sg, PI);
+    if (p.pair_tol > 0.0) {
+      const int pieces_i = std::max(1, int(std::ceil(e.length / p.piece_m)));
+      double acc_max = 0.0, area_max = 0.0;
+      for (double v : p.acc) acc_max = std::max(acc_max, v);
+      for (double v : p.area) area_max = std::max(area_max, v);
+      // no pair farther than r_cut reaches pair_tol: the bound of every pair,
+      // area acc p_max w0 Omega/(pi R^2) int eps g exp(-mu r)/lambda^2, decreases with r
+      const double scale = area_max * acc_max * p_max * e.c0 / pieces_i;
+      const int nsub = int(p.sub_n.size());
+      double lo_r = p.R, hi_r = p.sub_dr * double(p.sub_cols - 1);
+      auto reach = [&](double rr) {
+        const double omega = 2.0 * PI * (1.0 - std::sqrt(1.0 - std::min((p.R / rr) * (p.R / rr), 1.0)));
+        return scale * omega / (PI * p.R * p.R) * sub_table(p.sub_ln0, p.sub_cols, p.sub_dr, rr, nsub);
+      };
+      if (reach(lo_r) <= p.pair_tol) {
+        r_cut = lo_r;
+      } else if (reach(hi_r) > p.pair_tol) {
+        r_cut = hi_r;
+      } else {
+        while (hi_r - lo_r > p.sub_dr) {
+          const double mid_r = 0.5 * (lo_r + hi_r);
+          if (reach(mid_r) > p.pair_tol) lo_r = mid_r;
+          else hi_r = mid_r;
+        }
+        r_cut = hi_r;
+      }
+    }
+  }
   const int pieces = std::max(1, int(std::ceil(e.length / p.piece_m)));
   const double dl = e.length / pieces;
   const double dt = (e.t1 - e.t0) / pieces;
@@ -196,7 +551,8 @@ void ring_step(const SinkPlan& p, const SinkStep& e, SinkChunk& ch)
     const double sy = e.y + (piece + 0.5) * dl * dy;
     const double sz = e.z + (piece + 0.5) * dl * dz;
     const double te = e.t0 + (piece + 0.5) * dt;
-    const int nc = candidates(p, sx, sy, sz, dx, dy, dz, th_min, th_max, ch.cand.data());
+    const int nc = sg > 0.0 ? candidates(p, sx, sy, sz, dx, dy, dz, th_min, th_max, ch.cand.data(), r_cut)
+                            : candidates(p, sx, sy, sz, dx, dy, dz, th_min, th_max, ch.cand.data());
     ch.tested[k_comp] += nc;
     for (int jj = 0; jj < nc; ++jj) {
       const std::int64_t j = ch.cand[jj];
@@ -207,6 +563,19 @@ void ring_step(const SinkPlan& p, const SinkStep& e, SinkChunk& ch)
       const double alpha = std::acos(cos_a);
       const double rho = std::asin(R / r);
       if (alpha + rho < th_min || alpha - rho > th_max) continue;
+      if (sg > 0.0) {
+        const double c_om = -(p.ori[3 * j] * wx + p.ori[3 * j + 1] * wy + p.ori[3 * j + 2] * wz) / r;
+        const double fa = (c_om + 1.0) / acc_step;
+        const std::int64_t ia = std::min(std::max(std::int64_t(fa), std::int64_t(0)), acc_last);
+        const double accv = p.acc[ia] + (fa - double(ia)) * (p.acc[ia + 1] - p.acc[ia]);
+        const double ratio = R / r;
+        const double omega = 2.0 * PI * (1.0 - std::sqrt(1.0 - ratio * ratio));
+        const double pref = p.area[j] * accv * omega / (PI * R * R) / (PI * PI * rho * rho);
+        ch.touch(std::int64_t(k_comp) * n_om + j);
+        ch.pairs[k_comp] += smeared_pair(p, j, r, alpha, rho, pref, b, sg, kap, w0, w2, te, p_max, q,
+                                         bins + std::size_t(j) * p.n_bins, skipped);
+        continue;
+      }
       const double a_hi = std::min(alpha + rho, 0.5 * PI - 1e-9);
       const double la = lambda_of_n(p.n, p.lam0, p.dlam, 1.0 / (b * std::cos(a_hi)));
       const double lb = lambda_of_n(p.n, p.lam0, p.dlam, 1.0 / (b * std::cos(std::max(alpha - rho, 0.0))));
@@ -333,23 +702,27 @@ void cell_of(const SinkPlan& p, const SinkStep& e, std::int64_t* key, double* va
   key[6] = std::int64_t(std::floor(delay / p.cell_size[4]));
   key[7] = e.family;
   const double w = e.c0;
+  // the direction of the step, vMF(kappa): mean r' d, second moments (1 - 3 b) d d^T + b I
+  double resultant = 1.0, b = 0.0;
+  vmf_moments(e.kappa, resultant, b);
+  const double wr = w * resultant, wa = w * (1.0 - 3.0 * b), wb = w * b;
   values[0] = w;
   values[1] = e.c2;
   values[2] = w * mx;
   values[3] = w * my;
   values[4] = w * mz;
-  values[5] = w * e.dx;
-  values[6] = w * e.dy;
-  values[7] = w * e.dz;
+  values[5] = wr * e.dx;
+  values[6] = wr * e.dy;
+  values[7] = wr * e.dz;
   values[8] = w * 0.5 * (e.t0 + e.t1);
   values[9] = w * e.length;
   values[10] = w * (e.t1 - e.t0);
-  values[11] = w * e.dx * e.dx;
-  values[12] = w * e.dy * e.dy;
-  values[13] = w * e.dz * e.dz;
-  values[14] = w * e.dx * e.dy;
-  values[15] = w * e.dx * e.dz;
-  values[16] = w * e.dy * e.dz;
+  values[11] = wa * e.dx * e.dx + wb;
+  values[12] = wa * e.dy * e.dy + wb;
+  values[13] = wa * e.dz * e.dz + wb;
+  values[14] = wa * e.dx * e.dy;
+  values[15] = wa * e.dx * e.dz;
+  values[16] = wa * e.dy * e.dz;
 }
 
 std::uint64_t hash_key(const std::int64_t* key)
@@ -384,6 +757,12 @@ void SinkPlan::check() const
     if (!(size > 0)) fail("cell sizes");
   if (!(light_per_m > 0) || !(flight_ns_per_m > 0) || !(max_phase > 0) || !(reference_phase_index > 0))
     fail("light, flight or phase indices");
+  if (!(spread_base >= 0) || !(spread_slope >= 0) || !(spread_onset > 0) || !(spread_decades > 0))
+    fail("step spread calibration");
+  if (!(spread_switch > 0) || !(spread_sigmas > 0) || !(spread_peak_margin >= 1) || !(spread_shared_ratio > 0)
+      || !(cap_mid_y > 0) || cap0_x.size() != cap0_w.size() || cap2_x.size() != cap2_w.size()
+      || cap6_x.size() != cap6_w.size())
+    fail("spread settings");
 }
 
 void CellMap::clear()
@@ -464,11 +843,14 @@ void LightSink::point(std::int64_t uid, int component, std::int64_t family, doub
   if (have_last_ && uid == last_uid_) {
     const double cx = x - last_[0], cy = y - last_[1], cz = z - last_[2];
     const double length = std::sqrt(cx * cx + cy * cy + cz * cz);
-    const double b = 0.5 * (last_[4] + beta);
-    if (length > 0 && step_length > 0 && b * plan_.reference_phase_index > 1) {
-      const double c0 = plan_.light_per_m * step_length;
+    double path = 0, mean = 1;
+    if (step_length > 0)
+      step_light(last_[4], beta, step_length, plan_.reference_phase_index, path, mean);
+    if (length > 0 && path > 0) {
+      const double c0 = plan_.light_per_m * path;
       add(SinkStep{last_[0], last_[1], last_[2], cx / length, cy / length, cz / length, length,
-                   c0, -c0 / (b * b), b, last_[3], t, component, family});
+                   c0, -c0 * mean, 1.0 / std::sqrt(mean), last_[3], t, component, family,
+                   vmf_kappa(step_spread(std::min(length / step_length, 1.0), plan_))});
     }
   }
   have_last_ = true;

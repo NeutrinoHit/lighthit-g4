@@ -211,6 +211,13 @@ no steps; `particles="primaries"` keeps only the primaries and their daughters
 worker threads while Geant4 runs; the result does not depend on the number of
 threads. The sink computes what `lighthit.streamed.stream_elements` computes
 from the stored steps (tested on the same Geant4 event).
+The light of a step is the Frank-Tamm integral along it, as LightHit's
+`g4_source.step_light`: the Lorentz factor runs linearly in the true path
+between the values of the two vertices, and the step radiates up to the point
+where `beta * reference_phase_index` reaches 1 (16 Gauss-Legendre nodes).
+The spread of the particle direction inside a step (`g4_source.StepSpread`)
+and the settings of the direct ring come with the plan from LightHit, so
+both sides use the same numbers.
 
 A muon for the muon route: `families=[True]` for it (one flag per primary).
 The sink then keeps the muon's own steps (`event.light["kept_steps"]`) and

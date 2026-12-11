@@ -52,8 +52,11 @@ class LightSink:
 
     def add_steps(self, elements, component=None, family=None):
         """Stored steps (``lighthit.SpectralLightElements``, threshold already applied);
-        ``family`` per step (default 0, -1 kept as a step)."""
+        ``family`` per step (default 0, -1 kept as a step). Their ``direction_kappa``
+        (default inf, sharp steps) sets the spread of their direction."""
         n = len(elements.length_m)
+        kappa = getattr(elements, "direction_kappa", None)
+        kappa = np.full(n, np.inf) if kappa is None else np.asarray(kappa, float)
         component = np.zeros(n, np.int64) if component is None else np.asarray(component, np.int64)
         family = np.zeros(n, np.int64) if family is None else np.asarray(family, np.int64)
         c = np.ascontiguousarray
@@ -61,7 +64,7 @@ class LightSink:
                              c(elements.length_m, float), c(elements.coefficient0, float),
                              c(elements.coefficient2, float), c(elements.beta, float),
                              c(elements.start_ns, float), c(elements.end_ns, float), c(component),
-                             c(family))
+                             c(family), c(kappa))
 
     def add_rows(self, tracks, component=None, family=None):
         """Stored vertices in the track format (rows of one ``uid`` contiguous)."""

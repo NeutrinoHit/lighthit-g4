@@ -623,6 +623,36 @@ SinkPlan sink_plan(const nb::dict& d)
   p.s_count = integers(d, "s_count");
   p.om_order = integers(d, "om_order");
   p.om_z = doubles(d, "om_z");
+  p.band = doubles(d, "band");
+  p.band_cols = count("band_cols");
+  p.band_y0 = number("band_y0");
+  p.band_dly = number("band_dly");
+  p.band_xo = number("band_xo");
+  p.band_y1 = number("band_y1");
+  p.spread_switch = number("spread_switch");
+  p.spread_sigmas = number("spread_sigmas");
+  p.spread_peak_margin = number("spread_peak_margin");
+  p.spread_shared_ratio = number("spread_shared_ratio");
+  p.cap_mid_y = number("cap_mid_y");
+  p.spread_base = number("spread_base");
+  p.spread_slope = number("spread_slope");
+  p.spread_onset = number("spread_onset");
+  p.spread_decades = number("spread_decades");
+  p.band_sigma = number("band_sigma");
+  p.spread_x = doubles(d, "spread_x");
+  p.spread_w = doubles(d, "spread_w");
+  p.cap0_x = doubles(d, "cap0_x");
+  p.cap0_w = doubles(d, "cap0_w");
+  p.cap2_x = doubles(d, "cap2_x");
+  p.cap2_w = doubles(d, "cap2_w");
+  p.cap6_x = doubles(d, "cap6_x");
+  p.cap6_w = doubles(d, "cap6_w");
+  p.sub_n = doubles(d, "sub_n");
+  p.sub_vg = doubles(d, "sub_vg");
+  p.sub_ln0 = doubles(d, "sub_ln0");
+  p.sub_ln2 = doubles(d, "sub_ln2");
+  p.sub_cols = count("sub_cols");
+  p.sub_dr = number("sub_dr");
   p.centre = fixed<3>(d, "frame_centre");
   p.axis = fixed<3>(d, "frame_axis");
   p.u = fixed<3>(d, "frame_u");
@@ -692,19 +722,20 @@ nb::dict sink_result(const LightSink& sink)
 // stored steps or stored vertices into a sink (tests, files written earlier)
 void sink_steps(LightSink& sink, DoubleArray start, DoubleArray direction, DoubleArray length,
                 DoubleArray c0, DoubleArray c2, DoubleArray beta, DoubleArray t0, DoubleArray t1,
-                IntArray component, IntArray family)
+                IntArray component, IntArray family, DoubleArray kappa)
 {
   const std::size_t n = length.size();
   if (start.size() != 3 * n || direction.size() != 3 * n || c0.size() != n || c2.size() != n
       || beta.size() != n || t0.size() != n || t1.size() != n || component.size() != n
-      || family.size() != n)
+      || family.size() != n || kappa.size() != n)
     throw std::invalid_argument("one row of every column per step");
   nb::gil_scoped_release release;
   for (std::size_t i = 0; i < n; ++i)
     sink.add(SinkStep{start.data()[3 * i], start.data()[3 * i + 1], start.data()[3 * i + 2],
                       direction.data()[3 * i], direction.data()[3 * i + 1], direction.data()[3 * i + 2],
                       length.data()[i], c0.data()[i], c2.data()[i], beta.data()[i], t0.data()[i],
-                      t1.data()[i], int(component.data()[i]), family.data()[i]});
+                      t1.data()[i], int(component.data()[i]), family.data()[i],
+                      kappa.data()[i]});
 }
 
 void sink_points(LightSink& sink, IntArray uid, IntArray component, IntArray family, DoubleArray x,
@@ -758,7 +789,7 @@ NB_MODULE(_core, module)
     .def("reset", [](LightSink& s) { nb::gil_scoped_release r; s.reset(); })
     .def("finish", [](LightSink& s) { nb::gil_scoped_release r; s.finish(); })
     .def("add_steps", &sink_steps, "start"_a, "direction"_a, "length"_a, "c0"_a, "c2"_a,
-         "beta"_a, "t0"_a, "t1"_a, "component"_a, "family"_a)
+         "beta"_a, "t0"_a, "t1"_a, "component"_a, "family"_a, "kappa"_a)
     .def("add_points", &sink_points, "uid"_a, "component"_a, "family"_a, "x"_a, "y"_a, "z"_a, "t"_a,
          "beta"_a, "step_length"_a)
     .def("result", &sink_result)
