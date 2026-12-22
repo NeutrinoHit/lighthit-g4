@@ -28,7 +28,13 @@ def test_rows_are_blocks_starting_with_zero_step(events):
         assert np.all(np.diff(uid) >= 0)
         first = np.r_[True, uid[1:] != uid[:-1]]
         assert np.all(event.tracks["step_length_m"][first] == 0)
-        assert np.all(event.tracks["step_length_m"][~first] > 0)
+        # any other row without a path repeats the vertex before it, after the process there
+        again = np.flatnonzero(~first & (event.tracks["step_length_m"] == 0))
+        assert len(again) > 0
+        for column in ("x_m", "y_m", "z_m", "t_ns"):
+            assert np.array_equal(event.tracks[column][again], event.tracks[column][again - 1])
+        assert np.all(event.tracks["step_length_m"][again - 1] > 0)
+        assert np.all(event.tracks["e_kin_GeV"][again] < event.tracks["e_kin_GeV"][again - 1])
         assert np.all(np.diff(event.tracks["t_ns"])[~first[1:]] >= 0)
 
 

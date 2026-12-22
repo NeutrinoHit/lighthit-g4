@@ -10,6 +10,7 @@ import pytest
 
 lh = pytest.importorskip("lighthit")
 pytest.importorskip("numba")
+from lighthit.direct_ring import RingConfig, example_step  # noqa: E402
 from lighthit.streamed import StreamPlan, stream_elements  # noqa: E402
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -88,6 +89,90 @@ def test_sink_equals_lighthit_and_does_not_depend_on_threads_or_blocks():
         compare(results[-1], ref)
     np.testing.assert_array_equal(results[0]["charge"], filled_again(plan, steps, component)["charge"])
     assert results[0]["charge"].sum() > 0 and len(results[0]["cell_key"][1]) > 0
+
+
+def ring_kernel(positions, **identifiers):
+    """The water and the wavelengths of :func:`kernel` with other OMs, all with acceptance 1."""
+    base = kernel()
+    positions = np.asarray(positions, float)
+    detector = lh.DetectorArray(positions, np.tile([0., 0., -1.], (len(positions), 1)), 0.15,
+                                lambda c: np.ones_like(np.asarray(c, float)),
+                                lambda w: np.full_like(np.asarray(w, float), 0.2),
+                                receiver_surface=lh.SphereSurface(0.216), identifiers=identifiers)
+    return lh.TransportKernel(base.medium, detector, base.config)
+
+
+def filled(plan, steps):
+    """What one sink thread makes of stored steps."""
+    from lighthit_g4 import LightSink
+    sink = LightSink(plan, threads=1)
+    sink.add_steps(steps)
+    sink.finish()
+    return sink.result()
+
+
+def test_an_om_between_two_crossings_of_its_string_is_read_once():
+    """A narrow cone along x crosses a vertical string 3 m away above and below the axis.
+
+    With beta = 0.7614 the cone angles are 0.172-0.240 rad and the angle of the OM sphere at
+    3 m is 0.072 rad: the string is inside the widened band at heights 0.30-0.97 m on either
+    side. Widened by the margin of 1 m both ranges hold the OM at 0.4 m.
+    """
+    k = ring_kernel([[3., 0., 0.4]], string_id=np.zeros(1, int))
+    step = example_step(direction=(1., 0., 0.), beta=0.7614)
+    plan = StreamPlan.of(k, [0., 0., 0.], axis=(1., 0., 0.))
+    got = filled(plan, step)
+    assert got["tested"][0] == 1 and got["pairs"][0] == 1
+    assert got["charge"].sum() > 0
+    compare(got, stream_elements(plan, step))
+
+
+def test_the_bound_of_a_skipped_pair_is_above_its_charge():
+    """What the tolerance removes from an OM is not larger than the sum of the skipped bounds.
+
+    OMs on a circle about the start of one step with a wide spread of its direction, from
+    inside the cone to far outside; the tolerances cut the pairs at different angles.
+    """
+    angle = np.linspace(0.3, 1.3, 201)
+    k = ring_kernel(30. * np.c_[np.sin(angle), np.zeros_like(angle), np.cos(angle)])
+    skipped_pairs = 0
+    for kappa in (400., 1000., 3000.):
+        step = example_step(kappa=kappa)
+        plans = {tolerance: StreamPlan.of(k, [0., 0., 0.], ring=RingConfig(pair_tolerance_pe=tolerance))
+                 for tolerance in (0., 1e-7, 1e-6, 1e-5, 1e-4)}
+        full = filled(plans.pop(0.), step)["charge"][0]
+        for plan in plans.values():
+            got = filled(plan, step)
+            lost = full - got["charge"][0]
+            skipped_pairs += np.count_nonzero(lost > 0)
+            assert np.all(lost <= got["skipped"][0] * (1 + 1e-12) + 1e-18)
+    assert skipped_pairs > 100
+
+
+def step_rows(beta):
+    """Two vertices 2 mm apart, true path 2.1 mm, with the velocities ``beta``."""
+    from lighthit_g4.simulation import TRACK_DTYPE
+    rows = np.zeros(2, TRACK_DTYPE)
+    rows["uid"] = 1
+    rows["z_m"] = [0.0, 0.002]
+    rows["step_length_m"] = [0.0, 0.0021]
+    rows["beta"] = beta
+    return rows
+
+
+@pytest.mark.parametrize("beta", [(0.95, 0.85), (0.80, 0.60), (0.60, 0.80)])
+def test_light_of_one_step_equals_lighthit(beta):
+    """A step that slows down, one that crosses the threshold downwards and one upwards."""
+    from lighthit.sources import G4Shower
+    from lighthit_g4 import LightSink
+    plan = StreamPlan.of(kernel(), [0., 0., 0.])
+    sink = LightSink(plan, threads=1)
+    sink.add_rows(step_rows(beta))
+    sink.finish()
+    got = sink.result()["light"][0]
+    n = plan.arrays["reference_phase_index"]
+    expected = G4Shower.from_rows(step_rows(beta), reference_phase_index=n).elements.coefficient0.sum()
+    assert got == pytest.approx(expected, rel=1e-12, abs=1e-12)
 
 
 def filled_again(plan, steps, component):

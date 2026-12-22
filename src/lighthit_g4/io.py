@@ -4,7 +4,9 @@
 thresholds and production cuts.  For every event ``n``:
 
 * ``event_<n>/tracks``: charged-particle vertices, numeric columns only
-  (``TRACK_DTYPE``), one contiguous block per ``uid``;
+  (``TRACK_DTYPE``), one contiguous block per ``uid``. Two rows at one vertex,
+  the second with ``step_length_m = 0``, are the particle before and after the
+  process that ended the step (see :mod:`lighthit_g4.simulation`);
 * ``event_<n>/particles``: every new track with parent, creator process,
   start, direction, kinetic energy and whether it was tracked;
 * attributes of ``event_<n>``: ``primaries`` (JSON list, ``uid = 1, 2, ...``

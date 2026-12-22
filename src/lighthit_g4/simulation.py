@@ -17,12 +17,40 @@ row layout that LightHit reads (``lighthit.sources.G4Shower.from_hdf5``):
 consecutive rows of one ``uid`` form a step, and the stored true path length
 belongs to the row that ends the step.
 
+A step ends where a process acts: a collision, a bremsstrahlung photon, a
+delta electron. Along the step the particle loses energy only by the deposit
+``dE``; the rest goes at the last point. So the row that ends the step holds
+the velocity and the kinetic energy ``T0 - dE`` before that process, and if
+the process took energy, a second row at the same vertex with
+``step_length_m = 0`` holds the values after it, where the next step starts.
+A reader that integrates the light between consecutive rows gets the light of
+the continuous slowing down, and nothing from the pair of equal vertices.
+Without the second row a proton of 1 GeV would seem to brake along the whole
+step before its collision (its light would be 1.2 % too small).
+
 Every new track is listed in the particle table with its parent, creator
 process and start, also when it is killed at once (neutrinos, or all
 secondaries with ``secondaries="none"``), so that the history of any
 particle (production, decay vertex, decay products, neutrinos) can be read back.  The
 only tracks left out are the electrons and gammas killed below the light
 threshold (see below): they are counted in ``Event.info``.
+
+``Event.info`` also holds the number of particles that left the water,
+charged and neutral, and the sum of their kinetic energies
+(``left_volume_particles``, ``left_volume_energy_GeV``): their light outside
+is not in the event. Neutrinos are not tracked and not in this sum.
+
+Energy limits.  The hadronic models of Geant4 end at
+``G4HadronicParameters::GetMaxEnergy``, 100 TeV per nucleon; above it Geant4
+finds no model at the first interaction and stops the program. The
+electromagnetic tables end at ``G4EmParameters::MaxKinEnergy``, 100 TeV in
+Geant4 and ``Config.em_max_energy_GeV`` here: above their last energy the pair
+production of a muon would not grow any more. :meth:`Simulation.run` refuses a
+primary above its limit (:func:`kinetic_limit_GeV`). A secondary hadron or
+gamma above the hadronic limit that interacts aborts its event, and ``run``
+raises ``RuntimeError`` (C++ backend; with geant4_pybind the program stops).
+The photonuclear cross section of the muon is constant above 1 PeV
+(``G4KokoulinMuonNuclearXS``).
 
 Light thresholds.  A particle radiates Cherenkov light only while
 ``beta * n > 1``.  With ``cherenkov_index = n`` the kinetic threshold of a
@@ -55,7 +83,7 @@ import numpy as np
 from ._version import VERSION
 
 __all__ = ["Config", "Primary", "Event", "Simulation", "TRACK_DTYPE",
-           "PARTICLE_DTYPE", "kinetic_threshold_MeV"]
+           "PARTICLE_DTYPE", "kinetic_limit_GeV", "kinetic_threshold_MeV"]
 
 NEUTRINOS = {12, 14, 16}
 
@@ -74,11 +102,56 @@ PARTICLE_DTYPE = np.dtype([
 ])
 
 
+#: Smallest share of the kinetic energy of a step that counts as taken by the
+#: process at its end; the rounding of ``T0 - dE`` is far below it. The same
+#: number is in ``cpp/core.cpp``.
+DISCRETE_LOSS_SHARE = 1e-9
+
+
+def beta_of_kinetic(kinetic, mass):
+    """Velocity ``v/c`` of a particle of kinetic energy ``kinetic`` and mass ``mass`` (one unit)."""
+    return math.sqrt(kinetic * (kinetic + 2.0 * mass)) / (kinetic + mass)
+
+
+def kinetic_limit_GeV(properties, limits):
+    """Largest kinetic energy at which Geant4 has models for a particle.
+
+    Parameters
+    ----------
+    properties : dict
+        ``type``, ``baryon_number`` and ``charge`` (``Simulation.particle_properties``).
+    limits : dict
+        ``hadronic`` (GeV per nucleon) and ``electromagnetic`` (GeV) limits.
+
+    Returns
+    -------
+    float
+        GeV; ``inf`` for a neutral lepton.
+
+    Examples
+    --------
+    >>> limits = {"hadronic": 1e5, "electromagnetic": 1e7}
+    >>> kinetic_limit_GeV({"type": "meson", "baryon_number": 0, "charge": 1.0}, limits)
+    100000.0
+    >>> kinetic_limit_GeV({"type": "nucleus", "baryon_number": 4, "charge": 2.0}, limits)
+    400000.0
+    >>> kinetic_limit_GeV({"type": "lepton", "baryon_number": 0, "charge": -1.0}, limits)
+    10000000.0
+    """
+    if properties["type"] != "lepton":
+        return min(limits["hadronic"] * max(abs(properties["baryon_number"]), 1), limits["electromagnetic"])
+    return limits["electromagnetic"] if properties["charge"] else math.inf
+
+
 def kinetic_threshold_MeV(mass_MeV, index):
     """Kinetic energy at which ``beta * index = 1``."""
     if index <= 1:
         raise ValueError("the Cherenkov index must exceed 1")
     return mass_MeV * (1.0 / math.sqrt(1.0 - 1.0 / index ** 2) - 1.0)
+
+
+#: What ``G4EmParameters::SetMaxEnergy`` accepts (Geant4 11.4.1): 600 MeV to 1e7 TeV.
+EM_MAX_ENERGY_RANGE_GEV = (0.6, 1e10)
 
 
 @dataclass(frozen=True)
@@ -90,6 +163,7 @@ class Config:
     center_m: tuple = (0.0, 0.0, 0.0)   # user coordinates of the cylinder centre
     production_cut_m: float = 0.5e-3    # range cut for gamma, e-, e+, proton
     cherenkov_index: float = 1.35
+    em_max_energy_GeV: float = 1e7      # end of the electromagnetic tables of Geant4
     kill_below_threshold: bool = True
     secondaries: str = "all"            # "all" or "none" (listed, not tracked)
     tau_decayer: str = "geant4"         # "geant4" (decay table) or "pythia"
@@ -110,6 +184,8 @@ class Config:
         for name in ("water_radius_m", "water_height_m", "production_cut_m"):
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be positive")
+        if not EM_MAX_ENERGY_RANGE_GEV[0] < self.em_max_energy_GeV < EM_MAX_ENERGY_RANGE_GEV[1]:
+            raise ValueError("em_max_energy_GeV must lie between {:g} and {:g} GeV".format(*EM_MAX_ENERGY_RANGE_GEV))
         kinetic_threshold_MeV(1.0, self.cherenkov_index)
 
 
@@ -196,6 +272,7 @@ class _CoreEngine:
         settings.center_m = tuple(float(v) for v in config.center_m)
         settings.production_cut_m = config.production_cut_m
         settings.cherenkov_index = config.cherenkov_index
+        settings.em_max_energy_GeV = config.em_max_energy_GeV
         settings.kill_below_threshold = config.kill_below_threshold
         settings.track_secondaries = config.secondaries == "all"
         settings.verbose = int(verbose)
@@ -225,15 +302,18 @@ class _CoreEngine:
             shot.time_ns = float(primary.time_ns)
             shot.polarization = float(primary.polarization)
             shots.append(shot)
-        rows, listed, below, cpu = self.engine.run(
+        rows, listed, info, cpu = self.engine.run(
             shots, int(seed), None if light is None else light._sink,
             list(components or []), list(decay_components or []), bool(tracks), int(particles),
             [int(bool(f)) for f in ([] if families is None else families)])
         return (np.frombuffer(rows, TRACK_DTYPE).copy(),
-                np.frombuffer(listed, PARTICLE_DTYPE).copy(), below, cpu)
+                np.frombuffer(listed, PARTICLE_DTYPE).copy(), info, cpu)
 
     def energy_cuts_MeV(self):
         return self.engine.energy_cuts_MeV()
+
+    def energy_limits_GeV(self):
+        return self.engine.energy_limits_GeV()
 
     def particle_properties(self, pdgid):
         return self.engine.particle_properties(int(pdgid))
@@ -263,12 +343,25 @@ class Simulation:
         self.threshold_e_MeV = self.engine.threshold_e_MeV
         self.events_done = 0
         self.primary_species = set()
+        self.energy_limits_GeV = self.engine.energy_limits_GeV()
         self.energy_cuts_MeV = None      # the cuts table is built by the first event
 
     def particle_properties(self, pdgid):
         """Geant4 definition of one particle: mass, charge, lifetime, decay table
         and who decays it (``"Geant4"`` or ``"external"``)."""
         return self.engine.particle_properties(pdgid)
+
+    def check_primary(self, primary):
+        """Raise ``ValueError`` for a primary outside the water or above the models of Geant4."""
+        x, y, z = np.asarray(primary.position_m) - np.asarray(self.config.center_m, float)
+        if math.hypot(x, y) > self.config.water_radius_m or abs(z) > 0.5 * self.config.water_height_m:
+            raise ValueError(f"the primary at {primary.position_m} m is outside the water: radius "
+                             f"{self.config.water_radius_m:g} m, height {self.config.water_height_m:g} m, "
+                             f"centre {tuple(self.config.center_m)} m")
+        limit = kinetic_limit_GeV(self.particle_properties(int(primary.pdgid)), self.energy_limits_GeV)
+        if primary.energy_GeV > limit:
+            raise ValueError(f"Geant4 has no models for PDG {primary.pdgid} above {limit:g} GeV "
+                             f"({primary.energy_GeV:g} GeV asked)")
 
     def header(self):
         return {
@@ -324,11 +417,12 @@ class Simulation:
                            tracks=tracks, particles=PARTICLES[particles], families=families)
         index = self.events_done
         seed = self.config.seed + index if seed is None else int(seed)
-        tracks, particles, below, cpu = self.engine.run(primaries, seed, **options)
+        for primary in primaries:
+            self.check_primary(primary)
+        tracks, particles, info, cpu = self.engine.run(primaries, seed, **options)
         if self.energy_cuts_MeV is None:
             self.energy_cuts_MeV = self.engine.energy_cuts_MeV()
         self.events_done += 1
         self.primary_species.update(int(p.pdgid) for p in primaries)
-        info = {"killed_below_threshold_at_birth": int(below)}
         return Event(index, primaries, seed, tracks, particles, cpu, info,
                      None if light is None else light.result())

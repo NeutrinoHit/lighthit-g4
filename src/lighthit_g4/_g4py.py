@@ -9,7 +9,9 @@ import numpy as np
 
 import geant4_pybind as g4
 
-from .simulation import NEUTRINOS, PARTICLE_DTYPE, TRACK_DTYPE, kinetic_threshold_MeV
+from .simulation import (DISCRETE_LOSS_SHARE, NEUTRINOS, PARTICLE_DTYPE, TRACK_DTYPE, beta_of_kinetic,
+                         kinetic_threshold_MeV)
+
 
 class _Recorder:
     """Python-side buffers filled by the user actions of one event."""
@@ -23,6 +25,8 @@ class _Recorder:
         self.tracks = []
         self.particles = []
         self.below_threshold = 0
+        self.left_particles = 0
+        self.left_energy = 0.0
         self.uid = self.parent = self.pdg = 0
         self.charged = False
         self.electron_cut = None
@@ -42,13 +46,30 @@ class _Recorder:
             direction.x, direction.y, direction.z,
             track.GetKineticEnergy() / g4.GeV, tracked))
 
-    def point(self, point, step_length):
+    def vertex(self, point, step_length, beta, kinetic):
+        """One row: the point, the path that led to it, the velocity and the kinetic energy there."""
         position = point.GetPosition()
         self.tracks.append((
             self.uid, self.parent, self.pdg,
             position.x / g4.m + self.offset[0], position.y / g4.m + self.offset[1],
             position.z / g4.m + self.offset[2], point.GetGlobalTime() / g4.ns,
-            point.GetBeta(), step_length / g4.m, point.GetKineticEnergy() / g4.GeV))
+            beta, step_length / g4.m, kinetic / g4.GeV))
+
+    def step_start(self, point):
+        self.vertex(point, 0.0, point.GetBeta(), point.GetKineticEnergy())
+
+    def step_end(self, step):
+        """The end of a step: the vertex before the process that ended it and, if the
+        process took energy, the vertex after it (see ``State::step_end`` of the core)."""
+        start = step.GetPreStepPoint()
+        end = step.GetPostStepPoint()
+        length = step.GetStepLength()
+        before = start.GetKineticEnergy() - step.GetTotalEnergyDeposit()
+        taken = before - end.GetKineticEnergy()
+        if taken > DISCRETE_LOSS_SHARE * start.GetKineticEnergy():
+            self.vertex(end, length, beta_of_kinetic(before, start.GetMass()), before)
+            length = 0.0
+        self.vertex(end, length, end.GetBeta(), end.GetKineticEnergy())
 
     def finish(self):
         tracks = np.array(self.tracks, TRACK_DTYPE) if self.tracks else np.empty(0, TRACK_DTYPE)
@@ -140,20 +161,23 @@ class _Stepping(g4.G4UserSteppingAction):
         super().__init__()
         self.sim = sim
         self.stop = g4.G4TrackStatus.fStopAndKill
+        self.boundary = g4.G4StepStatus.fWorldBoundary
 
     def UserSteppingAction(self, step):
         recorder = self.sim.recorder
+        end = step.GetPostStepPoint()
+        if end.GetStepStatus() == self.boundary:
+            recorder.left_particles += 1
+            recorder.left_energy += end.GetKineticEnergy()
         if not recorder.charged:
             return
         track = step.GetTrack()
         if track.GetCurrentStepNumber() == 1:
-            recorder.point(step.GetPreStepPoint(), 0.0)
-        post = step.GetPostStepPoint()
-        length = step.GetStepLength()
-        if length > 0:      # an at-rest step (annihilation, decay) repeats the last vertex
-            recorder.point(post, length)
+            recorder.step_start(step.GetPreStepPoint())
+        if step.GetStepLength() > 0:    # an at-rest step (annihilation, decay) repeats the last vertex
+            recorder.step_end(step)
         cut = recorder.electron_cut
-        if cut is not None and post.GetKineticEnergy() < cut:
+        if cut is not None and end.GetKineticEnergy() < cut:
             track.SetTrackStatus(self.stop)
 
 
@@ -188,6 +212,8 @@ class PybindEngine:
             raise ValueError(f"{config.physics_list} is not a reference physics list of geant4_pybind")
         physics = physics_class()
         physics.SetVerboseLevel(verbose)
+        # after the physics list, whose constructor resets the electromagnetic parameters
+        g4.G4EmParameters.Instance().SetMaxEnergy(config.em_max_energy_GeV * g4.GeV)
         # the run manager owns and deletes the list: a Python reference kept
         # beyond this call makes the interpreter delete it again at exit
         self.run_manager.SetUserInitialization(physics)
@@ -233,7 +259,14 @@ class PybindEngine:
         self.run_manager.BeamOn(1)
         cpu = time.process_time() - start
         tracks, particles = self.recorder.finish()
-        return tracks, particles, self.recorder.below_threshold, cpu
+        info = {"killed_below_threshold_at_birth": self.recorder.below_threshold,
+                "left_volume_particles": self.recorder.left_particles,
+                "left_volume_energy_GeV": self.recorder.left_energy / g4.GeV}
+        return tracks, particles, info, cpu
+
+    def energy_limits_GeV(self):
+        return {"hadronic": g4.G4HadronicParameters.Instance().GetMaxEnergy() / g4.GeV,
+                "electromagnetic": g4.G4EmParameters.Instance().MaxKinEnergy() / g4.GeV}
 
     def energy_cuts_MeV(self):
         water = g4.G4NistManager.Instance().FindOrBuildMaterial("G4_WATER")
@@ -252,6 +285,7 @@ class PybindEngine:
         name = definition.GetParticleName()
         return {"name": name, "mass_MeV": definition.GetPDGMass() / g4.MeV,
                 "charge": definition.GetPDGCharge() / g4.eplus,
+                "type": definition.GetParticleType(), "baryon_number": definition.GetBaryonNumber(),
                 "stable": bool(definition.GetPDGStable()),
                 "lifetime_ns": definition.GetPDGLifeTime() / g4.ns,
                 "decay_table": decay_table(name), "decayer": "Geant4"}

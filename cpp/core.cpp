@@ -26,7 +26,11 @@
 
 #include "G4DecayTable.hh"
 #include "G4Electron.hh"
+#include "G4EmParameters.hh"
 #include "G4Event.hh"
+#include "G4EventManager.hh"
+#include "G4ExceptionHandler.hh"
+#include "G4HadronicParameters.hh"
 #include "G4LogicalVolume.hh"
 #include "G4NistManager.hh"
 #include "G4PVPlacement.hh"
@@ -79,11 +83,21 @@ struct ParticleRow {
 static_assert(sizeof(TrackRow) == 80, "TRACK_DTYPE layout");
 static_assert(sizeof(ParticleRow) == 121, "PARTICLE_DTYPE layout");
 
+// Smallest share of the kinetic energy of a step that counts as taken by the process at its
+// end; the rounding of (kinetic energy - deposit) is far below it.
+constexpr double DISCRETE_LOSS_SHARE = 1e-9;
+
+// velocity v/c of a particle of kinetic energy T and mass m (any one unit)
+double beta_of_kinetic(double kinetic, double mass)
+{
+  return std::sqrt(kinetic * (kinetic + 2.0 * mass)) / (kinetic + mass);
+}
+
 struct Settings {
   std::string physics_list;
   double water_radius_m, water_height_m;
   std::array<double, 3> center_m;
-  double production_cut_m, cherenkov_index;
+  double production_cut_m, cherenkov_index, em_max_energy_GeV;
   bool kill_below_threshold, track_secondaries;
   int verbose;
 };
@@ -102,6 +116,9 @@ struct State {
   std::vector<TrackRow> tracks;
   std::vector<ParticleRow> particles;
   long below_threshold = 0;
+  // particles that left the water, charged and neutral, and their kinetic energy (MeV)
+  long left_particles = 0;
+  double left_energy = 0;
   // what is kept: the steps (tracks), the particles (0 all, 1 the primaries and
   // their daughters, 2 none) and the light of the steps (sink, may be null)
   bool record_tracks = true;
@@ -126,6 +143,8 @@ struct State {
   {
     tracks.clear();
     particles.clear();
+    left_particles = 0;
+    left_energy = 0;
     component_of.assign(shots.size() + 1, 0);
     family_of.assign(shots.size() + 1, 0);
     below_threshold = 0;
@@ -193,16 +212,40 @@ struct State {
     particles.push_back(row);
   }
 
-  void point(const G4StepPoint* point, double step_length)
+  // one vertex of the current particle: the point, the path that led to it, and the velocity
+  // and the kinetic energy there
+  void vertex(const G4StepPoint* point, double step_length, double beta, double kinetic)
   {
     const auto& c = settings.center_m;
     const G4ThreeVector position = point->GetPosition();
     const double x = position.x() / m + c[0], y = position.y() / m + c[1], z = position.z() / m + c[2];
-    const double t = point->GetGlobalTime() / ns, beta = point->GetBeta(), length = step_length / m;
+    const double t = point->GetGlobalTime() / ns, length = step_length / m;
     if (record_tracks)
-      tracks.push_back(TrackRow{uid, parent, pdg, x, y, z, t, beta, length,
-                                point->GetKineticEnergy() / GeV});
+      tracks.push_back(TrackRow{uid, parent, pdg, x, y, z, t, beta, length, kinetic / GeV});
     if (sink != nullptr) sink->point(uid, component, family, x, y, z, t, beta, length);
+  }
+
+  void step_start(const G4StepPoint* point)
+  {
+    vertex(point, 0.0, point->GetBeta(), point->GetKineticEnergy());
+  }
+
+  // The end of a step. Its Geant4 point holds the energy after the process that ended the step
+  // (a collision, a photon, a delta electron), while along the step the particle lost only the
+  // deposited energy. The first vertex ends the step with the energy before the process; if the
+  // process took energy, a second one at the same place and of zero length starts the next step.
+  void step_end(const G4Step* step)
+  {
+    const G4StepPoint* start = step->GetPreStepPoint();
+    const G4StepPoint* end = step->GetPostStepPoint();
+    double length = step->GetStepLength();
+    const double before = start->GetKineticEnergy() - step->GetTotalEnergyDeposit();
+    const double taken = before - end->GetKineticEnergy();
+    if (taken > DISCRETE_LOSS_SHARE * start->GetKineticEnergy()) {
+      vertex(end, length, beta_of_kinetic(before, start->GetMass()), before);
+      length = 0.0;
+    }
+    vertex(end, length, end->GetBeta(), end->GetKineticEnergy());
   }
 
   // stacking rule for a secondary: 1 track, 0 list only, -1 kill below threshold
@@ -309,14 +352,17 @@ class Stepping : public G4UserSteppingAction {
   explicit Stepping(State& state) : state_(state) {}
   void UserSteppingAction(const G4Step* step) override
   {
+    const G4StepPoint* end = step->GetPostStepPoint();
+    if (end->GetStepStatus() == fWorldBoundary) {
+      ++state_.left_particles;
+      state_.left_energy += end->GetKineticEnergy();
+    }
     if (!state_.charged) return;
     G4Track* track = step->GetTrack();
-    if (track->GetCurrentStepNumber() == 1) state_.point(step->GetPreStepPoint(), 0.0);
-    const G4StepPoint* post = step->GetPostStepPoint();
-    const double length = step->GetStepLength();
+    if (track->GetCurrentStepNumber() == 1) state_.step_start(step->GetPreStepPoint());
     // an at-rest step (annihilation, decay) repeats the last vertex
-    if (length > 0) state_.point(post, length);
-    if (state_.electron_cut >= 0 && post->GetKineticEnergy() < state_.electron_cut)
+    if (step->GetStepLength() > 0) state_.step_end(step);
+    if (state_.electron_cut >= 0 && end->GetKineticEnergy() < state_.electron_cut)
       track->SetTrackStatus(fStopAndKill);
   }
 
@@ -351,6 +397,22 @@ class Quiet : public G4UIsession {
   }
 };
 
+// Geant4 ends the process (abort) when a particle is above the energy range of the hadronic
+// models of its interaction, exception had005 of G4HadronicProcess::PostStepDoIt. Here the
+// event is aborted instead and the message is kept; all other exceptions are treated as usual.
+class HadronicLimitHandler : public G4ExceptionHandler {
+ public:
+  std::string error;
+  G4bool Notify(const char* origin, const char* code, G4ExceptionSeverity severity,
+                const char* description) override
+  {
+    if (std::string(code) != "had005") return G4ExceptionHandler::Notify(origin, code, severity, description);
+    error = description;
+    G4EventManager::GetEventManager()->AbortCurrentEvent();
+    return false;
+  }
+};
+
 double kinetic_threshold_MeV(double mass_MeV, double index)
 {
   if (index <= 1) throw std::invalid_argument("the Cherenkov index must exceed 1");
@@ -368,11 +430,14 @@ class Engine {
       G4UImanager::GetUIpointer()->SetCoutDestination(quiet_.get());
     }
     run_manager_.reset(G4RunManagerFactory::CreateRunManager(G4RunManagerType::Serial));
+    hadronic_limit_ = std::make_unique<HadronicLimitHandler>();   // replaces the handler of the run manager
     G4PhysListFactory factory(settings.verbose);
     if (!factory.IsReferencePhysList(settings.physics_list))
       throw std::invalid_argument(settings.physics_list + " is not a Geant4 reference physics list");
     G4VModularPhysicsList* physics = factory.GetReferencePhysList(settings.physics_list);
     physics->SetVerboseLevel(settings.verbose);
+    // after the physics list, whose constructor resets the electromagnetic parameters
+    G4EmParameters::Instance()->SetMaxEnergy(settings.em_max_energy_GeV * GeV);
     if (!external_decays.empty()) {
       if (decayer.is_none()) throw std::invalid_argument("external decays need a decay function");
       external_ = new ExternalDecayPhysics(decayer, external_decays);
@@ -458,6 +523,12 @@ class Engine {
       external_->decayer->error.clear();
       throw std::runtime_error("external decay failed, event aborted: " + error);
     }
+    if (!hadronic_limit_->error.empty()) {
+      const std::string error = hadronic_limit_->error;
+      hadronic_limit_->error.clear();
+      throw std::runtime_error("a particle of the event is above the energy limit of the hadronic models of "
+                               "Geant4, event aborted: " + error);
+    }
     auto by_uid = [](const auto& a, const auto& b) { return a.uid < b.uid; };
     std::stable_sort(state_.tracks.begin(), state_.tracks.end(), by_uid);
     std::stable_sort(state_.particles.begin(), state_.particles.end(), by_uid);
@@ -465,7 +536,21 @@ class Engine {
                      state_.tracks.size() * sizeof(TrackRow));
     nb::bytes particles(reinterpret_cast<const char*>(state_.particles.data()),
                         state_.particles.size() * sizeof(ParticleRow));
-    return nb::make_tuple(tracks, particles, state_.below_threshold, cpu);
+    nb::dict info;
+    info["killed_below_threshold_at_birth"] = state_.below_threshold;
+    info["left_volume_particles"] = state_.left_particles;
+    info["left_volume_energy_GeV"] = state_.left_energy / GeV;
+    return nb::make_tuple(tracks, particles, info, cpu);
+  }
+
+  // Largest kinetic energies of the models: of the hadronic ones per nucleon, of the
+  // electromagnetic ones per particle.
+  nb::dict energy_limits_GeV() const
+  {
+    nb::dict out;
+    out["hadronic"] = G4HadronicParameters::Instance()->GetMaxEnergy() / GeV;
+    out["electromagnetic"] = G4EmParameters::Instance()->MaxKinEnergy() / GeV;
+    return out;
   }
 
   // valid once an event has built the cuts table
@@ -491,6 +576,8 @@ class Engine {
     out["name"] = std::string(definition->GetParticleName());
     out["mass_MeV"] = definition->GetPDGMass() / MeV;
     out["charge"] = definition->GetPDGCharge() / eplus;
+    out["type"] = std::string(definition->GetParticleType());
+    out["baryon_number"] = definition->GetBaryonNumber();
     out["stable"] = bool(definition->GetPDGStable());
     out["lifetime_ns"] = definition->GetPDGLifeTime() / ns;
     nb::list channels;
@@ -547,6 +634,7 @@ class Engine {
   State state_;
   std::unique_ptr<Quiet> quiet_;
   std::unique_ptr<G4RunManager> run_manager_;
+  std::unique_ptr<HadronicLimitHandler> hadronic_limit_;
   ExternalDecayPhysics* external_ = nullptr;   // owned by the physics list
   std::vector<int> external_pdgids_;
 };
@@ -768,6 +856,7 @@ NB_MODULE(_core, module)
     .def_rw("center_m", &Settings::center_m)
     .def_rw("production_cut_m", &Settings::production_cut_m)
     .def_rw("cherenkov_index", &Settings::cherenkov_index)
+    .def_rw("em_max_energy_GeV", &Settings::em_max_energy_GeV)
     .def_rw("kill_below_threshold", &Settings::kill_below_threshold)
     .def_rw("track_secondaries", &Settings::track_secondaries)
     .def_rw("verbose", &Settings::verbose);
@@ -803,6 +892,7 @@ NB_MODULE(_core, module)
          "components"_a = std::vector<int>(), "decay_components"_a = std::vector<int>(),
          "record_tracks"_a = true, "record_particles"_a = 0, "families"_a = std::vector<int>())
     .def("energy_cuts_MeV", &Engine::energy_cuts_MeV)
+    .def("energy_limits_GeV", &Engine::energy_limits_GeV)
     .def("particle_properties", &Engine::particle_properties, "pdgid"_a)
     .def("decayer_counts", &Engine::decayer_counts)
     .def("tracked_species", &Engine::tracked_species)

@@ -52,7 +52,7 @@ struct SinkPlan {
   int chunks = 16;
   std::vector<double> s_cx, s_cy, s_dev, om_z;
   std::vector<std::int64_t> s_start, s_count, om_order;
-  // steps with a spread direction (lighthit.direct_ring._smeared_pair)
+  // steps with a spread direction (lighthit._spread_cone_numba)
   std::vector<double> band;             // (band_rows, band_cols)
   int band_cols = 0;
   double band_y0 = 0, band_dly = 0, band_xo = 0, band_y1 = 0;
@@ -81,7 +81,7 @@ struct SinkStep {
 
 struct SinkChunk;
 
-constexpr int CELL_KEYS = 8;   // the 7 keys of emission_cells._keys and the family
+constexpr int CELL_KEYS = 8;   // the 7 keys of emission_cells.cell_keys and the family
 constexpr int CELL_SUMS = 17;
 
 // finest-level cells of one component: open addressing on the integer keys

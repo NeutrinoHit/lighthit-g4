@@ -1,7 +1,9 @@
-// Light sink (light_sink.hh).  The direct ring follows
-// lighthit._direct_ring_numba (_candidates, _steps) line by line, the cell
-// keys lighthit.emission_cells._keys, the earliest arrival
-// lighthit._shower_basis.earliest_element_arrival.
+// Light sink (light_sink.hh).  The direct ring follows LightHit's compiled
+// kernel step by step: lighthit._ring_strings_numba (the candidate OMs),
+// lighthit._direct_ring_numba (sharp steps) and lighthit._spread_cone_numba
+// (steps with a spread direction).  The cell keys and sums are those of
+// lighthit.emission_cells, the earliest arrival that of
+// lighthit.basis_response.earliest_element_arrival.
 #include "light_sink.hh"
 
 #include <algorithm>
@@ -28,7 +30,7 @@ double lorentz(double beta)
 }
 
 // where the cone's direction density is sampled for its peak, in spread sigmas about the cone
-// (lighthit._direct_ring_numba.PEAK_SAMPLES_SIGMA)
+// (lighthit._spread_cone_numba.PEAK_SAMPLES_SIGMA)
 constexpr double PEAK_SAMPLES_SIGMA[7] = {-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0};
 
 // Spread of the direction inside a step, as lighthit.g4_source.StepSpread (its numbers come
@@ -75,13 +77,15 @@ void vmf_moments(double kappa, double& r, double& b)
 
 // Frank-Tamm light of a step, as lighthit.g4_source.step_light: gamma linear in the true
 // path between the vertices, radiating while beta * n > 1. Sets the radiating path and the
-// mean of 1/beta^2 over it (path 0 and mean 1 when the start is below the threshold).
+// mean of 1/beta^2 over it (path 0 and mean 1 when the whole step is below the threshold).
+// The integral runs from the faster end, whichever vertex it is.
 void step_light(double beta_before, double beta_after, double true_path, double n, double& path,
                 double& mean)
 {
-  const double g0 = lorentz(beta_before), g1 = lorentz(beta_after);
+  const double before = lorentz(beta_before), after = lorentz(beta_after);
+  const double g0 = std::max(before, after), g1 = std::min(before, after);
   const double gs = 1.0 / std::sqrt(1.0 - 1.0 / (n * n));
-  const double frac = g1 >= gs ? 1.0 : (g0 <= gs ? 0.0 : (g0 - gs) / (g0 - g1));
+  const double frac = g0 <= gs ? 0.0 : (g1 >= gs ? 1.0 : (g0 - gs) / (g0 - g1));
   path = true_path * frac;
   mean = 1.0;
   if (!(path > 0)) return;
@@ -121,7 +125,11 @@ int add_range(const SinkPlan& p, std::int64_t i0, std::int64_t m, double z0, dou
   return nc;
 }
 
-// OMs of the strings crossed by the cone band [th_min, th_max] (widened per string)
+// margin of the height search on a string, m (lighthit._ring_strings_numba.STRING_MARGIN_M)
+constexpr double STRING_MARGIN_M = 1.0;
+
+// OMs of the strings crossed by the cone band [th_min, th_max] (widened per string), each once
+// (lighthit._ring_strings_numba.candidate_oms)
 int candidates(const SinkPlan& p, double sx, double sy, double sz, double dx, double dy, double dz,
                double th_min, double th_max, std::int64_t* cand,
                double r_cut = std::numeric_limits<double>::infinity())
@@ -136,7 +144,7 @@ int candidates(const SinkPlan& p, double sx, double sy, double sz, double dx, do
     const double h = std::sqrt(a * a + b * b);
     const double dev = p.s_dev[s];
     if (cut && h - dev > r_cut) continue;
-    if (h <= dev + R + 1.0) {
+    if (h <= dev + R + STRING_MARGIN_M) {
       if (cut) {
         nc = add_range(p, i0, m, sz - r_cut, sz + r_cut, cand, nc);
       } else {
@@ -148,8 +156,8 @@ int candidates(const SinkPlan& p, double sx, double sy, double sz, double dx, do
     const double c_hi = std::cos(std::max(th_min - delta, 0.0));
     const double c_lo = std::cos(std::min(th_max + delta, PI));
     const double k = a * dx + b * dy;
-    double zlo = p.om_z[i0] - sz - 1.0;
-    double zhi = p.om_z[i0 + m - 1] - sz + 1.0;
+    double zlo = p.om_z[i0] - sz - STRING_MARGIN_M;
+    double zhi = p.om_z[i0 + m - 1] - sz + STRING_MARGIN_M;
     if (cut) {
       zlo = std::max(zlo, -r_cut);
       zhi = std::min(zhi, r_cut);
@@ -188,6 +196,11 @@ int candidates(const SinkPlan& p, double sx, double sy, double sz, double dx, do
       }
       pts[y + 1] = value;
     }
+    // intervals inside the band, widened by the margin. Two of them whose widened ranges
+    // overlap are one: an OM in both ranges must be read once
+    auto add_interval = [&](double low, double high) {
+      nc = add_range(p, i0, m, sz + low - STRING_MARGIN_M, sz + high + STRING_MARGIN_M, cand, nc);
+    };
     double u_keep = 0.0, v_keep = 0.0;
     bool have = false;
     for (int q = 0; q < npt - 1; ++q) {
@@ -196,22 +209,22 @@ int candidates(const SinkPlan& p, double sx, double sy, double sz, double dx, do
       const double mid = 0.5 * (u + v);
       const double f = (k + mid * dz) / std::sqrt(h * h + mid * mid);
       if (c_lo <= f && f <= c_hi) {
-        if (have && u <= v_keep) {
+        if (have && u - STRING_MARGIN_M <= v_keep + STRING_MARGIN_M) {
           v_keep = v;
         } else {
-          if (have) nc = add_range(p, i0, m, sz + u_keep - 1.0, sz + v_keep + 1.0, cand, nc);
+          if (have) add_interval(u_keep, v_keep);
           u_keep = u;
           v_keep = v;
           have = true;
         }
       }
     }
-    if (have) nc = add_range(p, i0, m, sz + u_keep - 1.0, sz + v_keep + 1.0, cand, nc);
+    if (have) add_interval(u_keep, v_keep);
   }
   return nc;
 }
 
-// exp(-z) I0(z), z >= 0 (lighthit._direct_ring_numba._i0e)
+// exp(-z) I0(z), z >= 0 (lighthit._spread_cone_numba.bessel_i0_scaled)
 double i0e(double z)
 {
   if (z <= 15.0) {
@@ -240,7 +253,7 @@ double vmf_ring(double kappa, double alpha, double theta)
   return lead * std::exp(-kappa * (1.0 - std::cos(alpha - theta))) * i0e(z);
 }
 
-// mean of vmf_ring over the cap of angular radius rho (lighthit._direct_ring_numba._vmf_ring_cap)
+// mean of vmf_ring over the cap of angular radius rho (lighthit._spread_cone_numba.spread_cone_cap_mean)
 double vmf_ring_cap(double kappa, double alpha, double theta, double rho, const std::vector<double>& cap_x,
                     const std::vector<double>& cap_w)
 {
@@ -260,7 +273,7 @@ double vmf_ring_cap(double kappa, double alpha, double theta, double rho, const 
   return total;
 }
 
-// the semicircle convolved with a Gaussian, from the band table (_semi_band)
+// the semicircle convolved with a Gaussian, from the band table (smeared_chord)
 double semi_band(const SinkPlan& p, double x, double y)
 {
   x = std::abs(x);
@@ -283,7 +296,7 @@ double semi_band(const SinkPlan& p, double x, double y)
   return out;
 }
 
-// row k of a table on the grid j dr, linear in r (0 beyond its end) (_ln_table)
+// row k of a table on the grid j dr, linear in r (0 beyond its end) (lighthit._ring_light_numba.distance_table)
 double sub_table(const std::vector<double>& table, int cols, double dr, double r, int k)
 {
   const double f = r / dr;
@@ -308,7 +321,7 @@ inline void add_bins(const SinkPlan& p, double* row, double val, double te, doub
   if (0 <= ib - 1 && ib - 1 < p.n_bins) row[ib - 1] += val * early;
 }
 
-// one step piece with a spread direction at one OM (_smeared_pair); 1 when evaluated
+// one step piece with a spread direction at one OM (spread_pair); 1 when evaluated
 int smeared_pair(const SinkPlan& p, std::int64_t j, double r, double alpha, double rho, double pref,
                  double b, double sg, double kap, double w0, double w2, double te, double p_max,
                  double* q, double* row, double* skipped)
@@ -324,11 +337,13 @@ int smeared_pair(const SinkPlan& p, std::int64_t j, double r, double alpha, doub
     const double th_lo = std::acos(1.0 / (b * p.sub_n[0]));
     const double th_hi = std::acos(1.0 / (b * p.sub_n[nsub - 1]));
     if (p.pair_tol > 0.0) {
-      double gap = std::max(std::max(std::max(th_lo, th_hi) - alpha, alpha - std::min(th_lo, th_hi)), 0.0);
-      gap = std::max(gap - rho - 0.5 * std::abs(th_hi - th_lo), 0.0);
+      // angle from the cap to the nearest cone of the band (sub_band_pair_bound): the angle to
+      // the middle cone would put the bound below the charge near the band edges
+      const double th_mid = 0.5 * (th_lo + th_hi);
+      const double gap = std::max(std::abs(alpha - th_mid) - 0.5 * std::abs(th_hi - th_lo) - rho, 0.0);
       const double lead = kap / (2.0 * PI * (-std::expm1(-2.0 * kap)));
       const double p_up = std::min(lead * std::exp(-kap * (1.0 - std::cos(gap))), p_max);
-      const double bound = pref * PI * PI * rho * rho * p_up * w0 * light0;
+      const double bound = pref * PI * PI * rho * rho * p_up * (w0 + std::max(w2, 0.0)) * light0;
       if (bound < p.pair_tol) {
         skipped[j] += bound;
         return 0;
@@ -458,7 +473,7 @@ struct SinkChunk {
     pairs.assign(components, 0);
     tested.assign(components, 0);
     early.assign(q.size(), std::numeric_limits<double>::infinity());
-    cand.assign(4 * std::size_t(n_om), 0);   // a string may list an OM twice
+    cand.assign(std::size_t(n_om), 0);   // every OM is read at most once
   }
   void touch(std::int64_t row)
   {
@@ -483,7 +498,7 @@ struct SinkChunk {
 
 namespace {
 
-// direct ring of one step into a chunk (lighthit._direct_ring_numba._steps)
+// direct ring of one step into a chunk (lighthit._direct_ring_numba.ring_of_step)
 void ring_step(const SinkPlan& p, const SinkStep& e, SinkChunk& ch)
 {
   const int n_om = p.n_om();
@@ -654,7 +669,7 @@ void ring_step(const SinkPlan& p, const SinkStep& e, SinkChunk& ch)
   }
 }
 
-// lighthit._shower_basis.earliest_element_arrival for one step
+// lighthit.basis_response.earliest_element_arrival for one step
 void earliest_step(const SinkPlan& p, const SinkStep& e, double* earliest)
 {
   const int n_om = p.n_om();
@@ -670,7 +685,7 @@ void earliest_step(const SinkPlan& p, const SinkStep& e, double* earliest)
   }
 }
 
-// lighthit.emission_cells._keys of one step (finest level) and its sums
+// lighthit.emission_cells.cell_keys of one step (finest level) and its sums (step_sum_columns)
 void cell_of(const SinkPlan& p, const SinkStep& e, std::int64_t* key, double* values)
 {
   const double mx = e.x + 0.5 * e.length * e.dx;

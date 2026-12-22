@@ -105,15 +105,36 @@ Rows of one `uid` are contiguous and in time order; the first row is the
 particle start (`step_length_m = 0`), each next row ends a step and carries
 its true path length. At-rest steps (zero length) are not written.
 
+A step ends where a process acts (a collision, a bremsstrahlung photon, a delta
+electron). Its row holds the velocity and the energy before that process: along
+the step the particle loses only the energy deposited in the water. If the
+process took energy, one more row follows at the same vertex with
+`step_length_m = 0` and the values after it, where the next step starts. Such a
+pair has no path and no light; readers that join consecutive rows need no change.
+
 `event_<n>/particles` — every new track: `uid, parent_uid, pdgid, mass_GeV,
 creator, x_m, y_m, z_m, t_ns, dx, dy, dz, e_kin_GeV, tracked`. Neutrinos are
 listed but not tracked. Attributes of `event_<n>`: `primaries` (JSON list,
 `uid = 1, 2, ...` in this order; files of 0.1.0a1 have one `primary`), seed, CPU time,
 `info` (number of electrons and gammas killed at birth below the light
-threshold, which are not listed).
+threshold, which are not listed; number and total kinetic energy of the
+particles that left the water, without neutrinos).
 
 Units: m, ns, GeV. Positions are in the user frame (`center_m` is the centre
 of the water cylinder).
+
+## Energy limits
+
+`Simulation.run` refuses (`ValueError`) a primary outside the water and a
+primary above the models of Geant4:
+
+* hadrons, nuclei and gammas: 100 TeV per nucleon, the end of the hadronic
+  models (`G4HadronicParameters::GetMaxEnergy`). A secondary above it that
+  interacts aborts its event with a `RuntimeError` (C++ core);
+* e±, μ, τ: `Config.em_max_energy_GeV`, by default 10⁷ GeV. It is given to
+  `G4EmParameters::SetMaxEnergy`; the value of Geant4 itself is 100 TeV, above
+  which the pair production of a muon stops growing. The photonuclear cross
+  section of the muon is constant above 1 PeV.
 
 ## Light threshold
 
@@ -258,7 +279,10 @@ of the decay products. Tau (Pythia, 5000 decays per helicity): pion spectrum
 against the helicity, energy of the products, products left to Geant4.
 Format: row blocks, frame, cuts, kill rule, that LightHit reads the file and
 finds the shower axis along the primary direction, and that the C++ core and
-the geant4_pybind version give identical events. Light sink (needs LightHit):
+the geant4_pybind version give identical events. Steps: the light of the rows of
+1 GeV p, π⁺ and e⁻ against the light of the continuous ionisation loss from the
+published formulas. Guards: refused primaries, an interaction above
+the hadronic limit, energy that left the water. Light sink (needs LightHit):
 against `lighthit.streamed.stream_elements` on the same steps, stored and from
 a Geant4 run with three light components (step, pair and cell counts equal,
 charges and bins within 1e-10), independent of threads and block size, and
@@ -273,11 +297,11 @@ produce the same events:
 
 | primary | C++ core | geant4_pybind | rows per event |
 |---|---|---|---|
-| e⁻ 1 GeV | 1.0 ms | 9.4 ms | 1.3 × 10³ |
-| e⁻ 10 GeV | 10 ms | 96 ms | 1.3 × 10⁴ |
-| e⁻ 100 GeV | 0.10 s | 0.96 s | 1.3 × 10⁵ |
-| e⁻ 1 TeV | 0.99 s | 9.8 s | 1.3 × 10⁶ |
-| τ 1 TeV (full event, 30 events) | 0.43 s | 4.0 s | 5.3 × 10⁵ |
+| e⁻ 1 GeV | 1.0 ms | 9.4 ms | 1.6 × 10³ |
+| e⁻ 10 GeV | 10 ms | 96 ms | 1.6 × 10⁴ |
+| e⁻ 100 GeV | 0.10 s | 0.96 s | 1.6 × 10⁵ |
+| e⁻ 1 TeV | 0.99 s | 9.8 s | 1.6 × 10⁶ |
+| τ 1 TeV (full event, 30 events) | 0.43 s | 4.0 s | 6.7 × 10⁵ |
 
 (`benchmarks/speed.py`; the first event of a run is left out.) Without the
 kill rule an electron shower takes about 1.9 times longer and writes 3.3
