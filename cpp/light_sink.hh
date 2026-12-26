@@ -58,6 +58,9 @@ struct SinkPlan {
   double band_y0 = 0, band_dly = 0, band_xo = 0, band_y1 = 0;
   double spread_switch = 0, spread_sigmas = 0, band_sigma = 0;
   double spread_peak_margin = 0, spread_shared_ratio = 0, cap_mid_y = 0;
+  // pairs closer than near_radii sphere radii, ray by ray (lighthit._near_ring_numba)
+  double near_radii = 0;
+  std::vector<double> near_x, near_w, near_polar_x, near_polar_w;
   // the spread inside a step (lighthit.g4_source.StepSpread)
   double spread_base = 0, spread_slope = 0, spread_onset = 0, spread_decades = 0;
   std::vector<double> spread_x, spread_w, cap0_x, cap0_w, cap2_x, cap2_w, cap6_x, cap6_w;

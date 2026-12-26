@@ -20,10 +20,6 @@ namespace {
 constexpr double C_M_PER_NS = 0.299792458;
 constexpr double PI = 3.141592653589793;
 
-// Gauss-Legendre nodes and weights on [0, 1] (16 points), as numpy.polynomial.legendre.leggauss(16)
-constexpr double STEP_NODES[16] = {0.005299532504175031, 0.0277124884633837, 0.06718439880608418, 0.12229779582249845, 0.19106187779867811, 0.2709916111713863, 0.35919822461037054, 0.4524937450811813, 0.5475062549188188, 0.6408017753896295, 0.7290083888286136, 0.8089381222013219, 0.8777022041775016, 0.9328156011939158, 0.9722875115366163, 0.994700467495825};
-constexpr double STEP_WEIGHTS[16] = {0.013576229705877027, 0.031126761969323805, 0.0475792558412465, 0.06231448562776697, 0.07479799440828833, 0.08457825969750131, 0.0913017075224618, 0.09472530522753429, 0.09472530522753429, 0.0913017075224618, 0.08457825969750131, 0.07479799440828833, 0.06231448562776697, 0.0475792558412465, 0.031126761969323805, 0.013576229705877027};
-
 double lorentz(double beta)
 {
   return 1.0 / std::sqrt(std::max((1.0 - beta) * (1.0 + beta), 1e-300));
@@ -78,7 +74,8 @@ void vmf_moments(double kappa, double& r, double& b)
 // Frank-Tamm light of a step, as lighthit.g4_source.step_light: gamma linear in the true
 // path between the vertices, radiating while beta * n > 1. Sets the radiating path and the
 // mean of 1/beta^2 over it (path 0 and mean 1 when the whole step is below the threshold).
-// The integral runs from the faster end, whichever vertex it is.
+// The integral of 1/beta^2 over gamma from g0 (the faster end) to ge is closed:
+// mean = 1 + atanh(z) / z / (g0 ge - 1), z = (g0 - ge) / (g0 ge - 1).
 void step_light(double beta_before, double beta_after, double true_path, double n, double& path,
                 double& mean)
 {
@@ -89,13 +86,10 @@ void step_light(double beta_before, double beta_after, double true_path, double 
   path = true_path * frac;
   mean = 1.0;
   if (!(path > 0)) return;
-  const double ge = g0 + (g1 - g0) * frac;
-  double sum = 0.0;
-  for (int k = 0; k < 16; ++k) {
-    const double gamma = g0 + (ge - g0) * STEP_NODES[k];
-    sum += 1.0 / (1.0 - 1.0 / (gamma * gamma)) * STEP_WEIGHTS[k];
-  }
-  mean = sum;
+  const double ge = std::max(g1, gs);
+  const double product = g0 * ge - 1.0;
+  const double z = (g0 - ge) / product;
+  mean = 1.0 + (z > 0 ? std::atanh(z) / z : 1.0) / product;
 }
 
 double lambda_of_n(const std::vector<double>& n_t, double lam0, double dlam, double value)
@@ -452,6 +446,227 @@ int smeared_pair(const SinkPlan& p, std::int64_t j, double r, double alpha, doub
   return 1;
 }
 
+// ---------------------------------------------------------------------------
+// A pair close to the sphere, ray by ray (lighthit._near_ring_numba: the formulas and names)
+// ---------------------------------------------------------------------------
+
+// the pair in the axes d, e1 (across the step, towards the OM), e2 (arc_frame)
+struct ArcFrame {
+  double r, R, cos_alpha, sin_alpha, cos_rho, facing_d, facing_1, facing_2;
+};
+
+struct Ray {
+  double path, response;
+};
+
+ArcFrame arc_frame(const double* w, const double* d, const double* o, double r, double R)
+{
+  const double cos_alpha = std::min(std::max(w[0] * d[0] + w[1] * d[1] + w[2] * d[2], -1.0), 1.0);
+  double a[3] = {w[0] - cos_alpha * d[0], w[1] - cos_alpha * d[1], w[2] - cos_alpha * d[2]};
+  const double sin_alpha = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+  double norm = sin_alpha;
+  if (norm == 0.0) {
+    int k = 0;
+    for (int i = 1; i < 3; ++i)
+      if (std::abs(d[i]) < std::abs(d[k])) k = i;
+    for (int i = 0; i < 3; ++i) a[i] = -d[k] * d[i];
+    a[k] += 1.0;
+    norm = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+  }
+  for (double& x : a) x /= norm;
+  const double b[3] = {d[1] * a[2] - d[2] * a[1], d[2] * a[0] - d[0] * a[2], d[0] * a[1] - d[1] * a[0]};
+  return {r, R, cos_alpha, sin_alpha, std::sqrt(std::max(1.0 - (R / r) * (R / r), 0.0)),
+          -(o[0] * d[0] + o[1] * d[1] + o[2] * d[2]), -(o[0] * a[0] + o[1] * a[1] + o[2] * a[2]),
+          -(o[0] * b[0] + o[1] * b[1] + o[2] * b[2])};
+}
+
+// half of the arc of the cone psi inside the sphere (arc_half_angle)
+double arc_half_angle(double cos_psi, double sin_psi, const ArcFrame& f)
+{
+  const double across = sin_psi * f.sin_alpha, rest = f.cos_rho - cos_psi * f.cos_alpha;
+  if (rest <= -across) return PI;
+  if (rest >= across) return 0.0;
+  return std::acos(rest / across);
+}
+
+// path to the entry point and response of the ray phi = half sin(pi x / 2) (ray_of_arc)
+Ray ray_of_arc(const SinkPlan& p, double cos_psi, double sin_psi, double half, double x, double weight,
+               const ArcFrame& f)
+{
+  const double phi = half * std::sin(0.5 * PI * x);
+  const double share = half * 0.5 * PI * std::cos(0.5 * PI * x) * weight / (2.0 * PI);
+  const double cos_phi = std::cos(phi), sin_phi = std::sin(phi);
+  const double cos_gamma = cos_psi * f.cos_alpha + sin_psi * f.sin_alpha * cos_phi;
+  const double along = f.r * cos_gamma;
+  const double path = along - std::sqrt(std::max(f.R * f.R - (f.r * f.r - along * along), 0.0));
+  double facing = cos_psi * f.facing_d + sin_psi * (cos_phi * f.facing_1 + sin_phi * f.facing_2);
+  facing = std::min(std::max(facing, -1.0), 1.0);
+  const double fa = (facing + 1.0) / (2.0 / double(p.acc.size() - 1));
+  const std::int64_t ia = std::min(std::max(std::int64_t(fa), std::int64_t(0)), std::int64_t(p.acc.size()) - 2);
+  return {path, share * (p.acc[ia] + (fa - double(ia)) * (p.acc[ia + 1] - p.acc[ia]))};
+}
+
+inline void add_ray(const SinkPlan& p, double* row, double light, double arrival, std::int64_t j)
+{
+  const std::int64_t ib = std::int64_t(std::floor((arrival - p.origins[j] - p.edge0) / p.bin_w));
+  if (0 <= ib && ib < p.n_bins) row[ib] += light;
+}
+
+// entry factor of the ring tables (lighthit.direct_ring.entry_factor)
+inline double entry_gain(double x) { return 2.0 / (x * x) * ((x - 1.0) * std::exp(x) + 1.0); }
+
+// medium and light of one wavelength, per unit of w0 + w2 / n^2 and of the response
+struct SpectralNode {
+  double theta, mu, speed, light;
+};
+
+bool spectral_node(const SinkPlan& p, double lam, double jac, double b, double w0, double w2, SpectralNode& out)
+{
+  const std::int64_t last = std::int64_t(p.n.size()) - 2;
+  const double fi = (lam - p.lam0) / p.dlam;
+  const std::int64_t ii = std::min(std::int64_t(fi), last);
+  const double tt = fi - double(ii);
+  const double n = p.n[ii] + tt * (p.n[ii + 1] - p.n[ii]);
+  const double cth = 1.0 / (b * n);
+  if (cth >= 1.0) return false;
+  out.theta = std::acos(cth);
+  out.mu = p.mu[ii] + tt * (p.mu[ii + 1] - p.mu[ii]);
+  const double efficiency = (p.eg[ii] + tt * (p.eg[ii + 1] - p.eg[ii])) / entry_gain(out.mu * p.R);
+  out.speed = C_M_PER_NS / (p.ng[ii] + tt * (p.ng[ii + 1] - p.ng[ii]));
+  out.light = jac * (w0 + w2 / (n * n)) / (lam * lam) * efficiency;
+  return true;
+}
+
+// a sharp cone displaced by shift and weighted by share (near_sharp)
+void near_sharp(const SinkPlan& p, std::int64_t j, const ArcFrame& f, double alpha, double rho, double shift,
+                double share, double b, double w0, double w2, double te, double* q, double* row)
+{
+  const double a_hi = std::min(alpha - shift + rho, 0.5 * PI - 1e-9);
+  const double la = lambda_of_n(p.n, p.lam0, p.dlam, 1.0 / (b * std::cos(a_hi)));
+  const double lb = lambda_of_n(p.n, p.lam0, p.dlam, 1.0 / (b * std::cos(std::max(alpha - shift - rho, 0.0))));
+  if (lb <= la) return;
+  const double prefactor = share * p.area[j] / (PI * p.R * p.R);
+  double total = 0.0, p0 = la;
+  std::size_t kk = 0;
+  while (kk < p.knots.size() && p.knots[kk] <= la) ++kk;
+  while (p0 < lb) {
+    double p1 = lb;
+    if (kk < p.knots.size() && p.knots[kk] < lb) p1 = p.knots[kk++];
+    const double span = p1 - p0;
+    const bool end_piece = (p0 == la) || (p1 == lb);
+    const std::vector<double>& x = end_piece ? p.end_x : p.inner_x;
+    const std::vector<double>& w = end_piece ? p.end_w : p.inner_w;
+    for (std::size_t k = 0; k < x.size(); ++k) {
+      double lam, jac;
+      if (end_piece) {
+        const double s = 0.5 * (x[k] + 1.0);
+        lam = p0 + span * 0.5 * (1.0 - std::cos(PI * s));
+        jac = span * 0.25 * PI * std::sin(PI * s) * w[k];
+      } else {
+        lam = p0 + span * 0.5 * (x[k] + 1.0);
+        jac = span * 0.5 * w[k];
+      }
+      SpectralNode node;
+      if (!spectral_node(p, lam, jac, b, w0, w2, node)) continue;
+      const double psi = node.theta + shift, cos_psi = std::cos(psi), sin_psi = std::sin(psi);
+      const double half = arc_half_angle(cos_psi, sin_psi, f);
+      if (half <= 0.0) continue;
+      for (std::size_t m = 0; m < p.near_x.size(); ++m) {
+        const Ray ray = ray_of_arc(p, cos_psi, sin_psi, half, p.near_x[m], p.near_w[m], f);
+        const double val = prefactor * node.light * ray.response * std::exp(-node.mu * ray.path);
+        total += val;
+        add_ray(p, row, val, te + ray.path / node.speed, j);
+      }
+    }
+    p0 = p1;
+  }
+  q[j] += total;
+}
+
+// a widely spread cone (near_spread)
+void near_spread(const SinkPlan& p, std::int64_t j, const ArcFrame& f, double alpha, double rho, double b,
+                 double sg, double kap, double w0, double w2, double te, double* q, double* row)
+{
+  const double th_hi = std::acos(1.0 / (b * p.n_max)), th_lo = std::acos(std::min(1.0 / (b * p.n_min), 1.0));
+  const double low = std::max({alpha - rho, th_lo - p.spread_sigmas * sg, 0.0});
+  const double high = std::min({alpha + rho, th_hi + p.spread_sigmas * sg, PI});
+  if (high <= low) return;
+  const double prefactor = p.area[j] / (PI * p.R * p.R), shift = 2.0 / 3.0 * p.R;
+  const std::size_t rays = p.near_x.size();
+  // the wavelengths of a partial band
+  std::vector<SpectralNode> nodes;
+  const int nsub = int(p.sub_n.size());
+  const bool whole = b * p.n_min > 1.0;
+  if (!whole) {
+    const double end = lambda_of_n(p.n, p.lam0, p.dlam, 1.0 / b);
+    double p0 = p.lam0;
+    std::size_t kk = 0;
+    while (p0 < end) {
+      double p1 = end;
+      if (kk < p.knots.size() && p.knots[kk] < end) p1 = p.knots[kk++];
+      for (std::size_t k = 0; k < p.spread_x.size(); ++k) {
+        SpectralNode node;
+        if (spectral_node(p, p0 + (p1 - p0) * 0.5 * (p.spread_x[k] + 1.0), (p1 - p0) * 0.5 * p.spread_w[k], b, w0,
+                          w2, node))
+          nodes.push_back(node);
+      }
+      p0 = p1;
+    }
+  }
+  std::vector<Ray> arc(rays);
+  double total = 0.0;
+  for (std::size_t i = 0; i < p.near_polar_x.size(); ++i) {
+    const double x = p.near_polar_x[i];
+    const double psi = 0.5 * (low + high) + 0.5 * (high - low) * std::sin(0.5 * PI * x);
+    const double d_psi = 0.5 * (high - low) * 0.5 * PI * std::cos(0.5 * PI * x) * p.near_polar_w[i];
+    const double cos_psi = std::cos(psi), sin_psi = std::sin(psi);
+    const double half = arc_half_angle(cos_psi, sin_psi, f);
+    if (half <= 0.0) continue;
+    for (std::size_t m = 0; m < rays; ++m)
+      arc[m] = ray_of_arc(p, cos_psi, sin_psi, half, p.near_x[m], p.near_w[m], f);
+    const double ring = prefactor * 2.0 * PI * sin_psi * d_psi;
+    if (whole) {
+      for (int k = 0; k < nsub; ++k) {
+        const double density = ring * vmf_ring(kap, psi, std::acos(1.0 / (b * p.sub_n[k])));
+        for (const Ray& ray : arc) {
+          const double val = density * ray.response
+                             * (w0 * sub_table(p.sub_ln0, p.sub_cols, p.sub_dr, ray.path + shift, k)
+                                + w2 * sub_table(p.sub_ln2, p.sub_cols, p.sub_dr, ray.path + shift, k));
+          total += val;
+          add_ray(p, row, val, te + ray.path / p.sub_vg[k], j);
+        }
+      }
+      continue;
+    }
+    for (const SpectralNode& node : nodes) {
+      const double density = ring * vmf_ring(kap, psi, node.theta) * node.light;
+      for (const Ray& ray : arc) {
+        const double val = density * ray.response * std::exp(-node.mu * ray.path);
+        total += val;
+        add_ray(p, row, val, te + ray.path / node.speed, j);
+      }
+    }
+  }
+  q[j] += total;
+}
+
+// one piece at an OM closer than near_radii sphere radii; w is the unit vector to its centre
+void near_pair(const SinkPlan& p, std::int64_t j, const double* w, const double* d, double r, double alpha,
+               double rho, double b, double sg, double kap, double w0, double w2, double te, double* q, double* row)
+{
+  const ArcFrame f = arc_frame(w, d, p.ori.data() + 3 * j, r, p.R);
+  if (sg > p.band_sigma) {
+    near_spread(p, j, f, alpha, rho, b, sg, kap, w0, w2, te, q, row);
+  } else if (sg > 0.0) {
+    const double displaced = std::sqrt(3.0) * sg;
+    near_sharp(p, j, f, alpha, rho, 0.0, 2.0 / 3.0, b, w0, w2, te, q, row);
+    near_sharp(p, j, f, alpha, rho, displaced, 1.0 / 6.0, b, w0, w2, te, q, row);
+    near_sharp(p, j, f, alpha, rho, -displaced, 1.0 / 6.0, b, w0, w2, te, q, row);
+  } else {
+    near_sharp(p, j, f, alpha, rho, 0.0, 1.0, b, w0, w2, te, q, row);
+  }
+}
+
 }  // namespace
 
 // accumulators of one chunk: only the touched (component, OM) rows are reduced and cleared
@@ -573,11 +788,18 @@ void ring_step(const SinkPlan& p, const SinkStep& e, SinkChunk& ch)
       const std::int64_t j = ch.cand[jj];
       const double wx = p.pos[3 * j] - sx, wy = p.pos[3 * j + 1] - sy, wz = p.pos[3 * j + 2] - sz;
       const double r = std::sqrt(wx * wx + wy * wy + wz * wz);
-      if (r <= R * 1.0001) continue;
+      if (r <= R) continue;
       const double cos_a = std::min(std::max((wx * dx + wy * dy + wz * dz) / r, -1.0), 1.0);
       const double alpha = std::acos(cos_a);
       const double rho = std::asin(R / r);
       if (alpha + rho < th_min || alpha - rho > th_max) continue;
+      if (r < p.near_radii * R) {
+        ch.touch(std::int64_t(k_comp) * n_om + j);
+        ch.pairs[k_comp] += 1;
+        const double w[3] = {wx / r, wy / r, wz / r}, d[3] = {dx, dy, dz};
+        near_pair(p, j, w, d, r, alpha, rho, b, sg, kap, w0, w2, te, q, bins + std::size_t(j) * p.n_bins);
+        continue;
+      }
       if (sg > 0.0) {
         const double c_om = -(p.ori[3 * j] * wx + p.ori[3 * j + 1] * wy + p.ori[3 * j + 2] * wz) / r;
         const double fa = (c_om + 1.0) / acc_step;
@@ -778,6 +1000,9 @@ void SinkPlan::check() const
       || !(cap_mid_y > 0) || cap0_x.size() != cap0_w.size() || cap2_x.size() != cap2_w.size()
       || cap6_x.size() != cap6_w.size())
     fail("spread settings");
+  if (!(near_radii >= 0) || near_x.size() != near_w.size() || near_polar_x.size() != near_polar_w.size()
+      || (near_radii > 0 && (near_x.empty() || near_polar_x.empty())))
+    fail("near-field settings");
 }
 
 void CellMap::clear()

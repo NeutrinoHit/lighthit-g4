@@ -42,11 +42,13 @@
 #include "G4RunManager.hh"
 #include "G4RunManagerFactory.hh"
 #include "G4Step.hh"
+#include "G4StepLimiterPhysics.hh"
 #include "G4SystemOfUnits.hh"
 #include "G4Track.hh"
 #include "G4Tubs.hh"
 #include "G4UIsession.hh"
 #include "G4UImanager.hh"
+#include "G4UserLimits.hh"
 #include "G4UserStackingAction.hh"
 #include "G4UserSteppingAction.hh"
 #include "G4UserTrackingAction.hh"
@@ -98,6 +100,7 @@ struct Settings {
   double water_radius_m, water_height_m;
   std::array<double, 3> center_m;
   double production_cut_m, cherenkov_index, em_max_energy_GeV;
+  double max_step_m = 0;   // 0: the steps of Geant4
   bool kill_below_threshold, track_secondaries;
   int verbose;
 };
@@ -269,6 +272,7 @@ class Detector : public G4VUserDetectorConstruction {
     auto* solid = new G4Tubs("Water", 0.0, s_.water_radius_m * m, 0.5 * s_.water_height_m * m,
                              0.0, 2 * M_PI);
     auto* logical = new G4LogicalVolume(solid, water, "Water");
+    if (s_.max_step_m > 0) logical->SetUserLimits(new G4UserLimits(s_.max_step_m * m));
     return new G4PVPlacement(nullptr, G4ThreeVector(), logical, "Water", nullptr, false, 0, true);
   }
 
@@ -444,6 +448,7 @@ class Engine {
       physics->RegisterPhysics(external_);
       external_pdgids_ = external_decays;
     }
+    if (settings.max_step_m > 0) physics->RegisterPhysics(new G4StepLimiterPhysics());   // charged particles
     run_manager_->SetUserInitialization(physics);
     electron_mass_MeV = G4Electron::Definition()->GetPDGMass() / MeV;
     state_.threshold_e_MeV = kinetic_threshold_MeV(electron_mass_MeV, settings.cherenkov_index);
@@ -722,6 +727,13 @@ SinkPlan sink_plan(const nb::dict& d)
   p.spread_peak_margin = number("spread_peak_margin");
   p.spread_shared_ratio = number("spread_shared_ratio");
   p.cap_mid_y = number("cap_mid_y");
+  if (d.contains("near_radii")) {   // a plan of LightHit before the near field: 0, the ring at every distance
+    p.near_radii = number("near_radii");
+    p.near_x = doubles(d, "near_x");
+    p.near_w = doubles(d, "near_w");
+    p.near_polar_x = doubles(d, "near_polar_x");
+    p.near_polar_w = doubles(d, "near_polar_w");
+  }
   p.spread_base = number("spread_base");
   p.spread_slope = number("spread_slope");
   p.spread_onset = number("spread_onset");
@@ -857,6 +869,7 @@ NB_MODULE(_core, module)
     .def_rw("production_cut_m", &Settings::production_cut_m)
     .def_rw("cherenkov_index", &Settings::cherenkov_index)
     .def_rw("em_max_energy_GeV", &Settings::em_max_energy_GeV)
+    .def_rw("max_step_m", &Settings::max_step_m)
     .def_rw("kill_below_threshold", &Settings::kill_below_threshold)
     .def_rw("track_secondaries", &Settings::track_secondaries)
     .def_rw("verbose", &Settings::verbose);

@@ -86,6 +86,8 @@ Read back with `read_event(path, n)`, or give the file to LightHit:
 Options: physics list (any Geant4 reference list, default `FTFP_BERT`),
 water radius and height, position of the water centre in the user frame,
 range cut (default 0.5 mm), Cherenkov index for the kill rule (default 1.35),
+`--max-step-m` (longest step of a charged particle; Geant4 chooses the steps
+without it),
 `--secondaries none` (only the primary is tracked; its secondaries are
 listed), `--keep-below-threshold`, `--tau-decayer geant4|pythia`,
 `--polarization` (helicity of the primary, used by external decays),
@@ -235,7 +237,7 @@ from the stored steps (tested on the same Geant4 event).
 The light of a step is the Frank-Tamm integral along it, as LightHit's
 `g4_source.step_light`: the Lorentz factor runs linearly in the true path
 between the values of the two vertices, and the step radiates up to the point
-where `beta * reference_phase_index` reaches 1 (16 Gauss-Legendre nodes).
+where `beta * reference_phase_index` reaches 1; the integral has a closed form.
 The spread of the particle direction inside a step (`g4_source.StepSpread`)
 and the settings of the direct ring come with the plan from LightHit, so
 both sides use the same numbers.

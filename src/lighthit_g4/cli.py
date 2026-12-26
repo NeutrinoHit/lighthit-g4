@@ -37,6 +37,8 @@ def parser():
     p.add_argument("--cherenkov-index", type=float, default=Config.cherenkov_index)
     p.add_argument("--em-max-energy-GeV", type=float, default=Config.em_max_energy_GeV,
                    help="end of the electromagnetic tables of Geant4")
+    p.add_argument("--max-step-m", type=float, default=Config.max_step_m,
+                   help="longest step of a charged particle (default: as Geant4 chooses)")
     p.add_argument("--keep-below-threshold", action="store_true",
                    help="track every particle, also those that cannot radiate")
     p.add_argument("--radius-m", type=float, default=Config.water_radius_m)
@@ -80,7 +82,7 @@ def main(argv=None):
     config = Config(physics_list=args.physics, water_radius_m=args.radius_m,
                     water_height_m=args.height_m, center_m=tuple(args.center),
                     production_cut_m=args.cut_m, cherenkov_index=args.cherenkov_index,
-                    em_max_energy_GeV=args.em_max_energy_GeV,
+                    em_max_energy_GeV=args.em_max_energy_GeV, max_step_m=args.max_step_m,
                     kill_below_threshold=not args.keep_below_threshold,
                     secondaries=args.secondaries, tau_decayer=args.tau_decayer,
                     backend=args.backend, seed=args.seed)

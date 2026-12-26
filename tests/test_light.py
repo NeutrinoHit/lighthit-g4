@@ -149,6 +149,24 @@ def test_the_bound_of_a_skipped_pair_is_above_its_charge():
     assert skipped_pairs > 100
 
 
+def test_the_light_of_a_step_beside_an_om_equals_lighthit():
+    """Pairs taken ray by ray: sharp, narrow and wide spread, whole and partial band, down to 1 mm from the glass."""
+    from lighthit_g4 import LightSink
+    radius_m = 0.216
+    away = np.array([[0.6, 0.2, 0.77], [0.0, 0.0, 1.0], [-0.5, 0.6, -0.62], [0.3, 0.66, 0.69]])
+    positions = np.concatenate([(radius_m + gap) * (away / np.linalg.norm(away, axis=1)[:, None])
+                                for gap in (0.001, 0.05, 0.5, 3.0)])
+    plan = StreamPlan.of(ring_kernel(positions), np.zeros(3))
+    charges = []
+    for beta in (1.0, 0.745):
+        for kappa in (None, 1e5, 300.0, 5.0):
+            steps = example_step(beta=beta, kappa=kappa, length_m=1e-4)
+            got, ref = filled(plan, steps), stream_elements(plan, steps)
+            compare(got, ref, rtol=1e-10)
+            charges.append(np.asarray(ref["charge"]).sum())
+    assert min(charges) > 0
+
+
 def step_rows(beta):
     """Two vertices 2 mm apart, true path 2.1 mm, with the velocities ``beta``."""
     from lighthit_g4.simulation import TRACK_DTYPE

@@ -52,6 +52,11 @@ raises ``RuntimeError`` (C++ backend; with geant4_pybind the program stops).
 The photonuclear cross section of the muon is constant above 1 PeV
 (``G4KokoulinMuonNuclearXS``).
 
+Step length.  Geant4 chooses the steps: between two collisions an electron
+scatters many times and turns inside one step. ``Config.max_step_m`` limits the
+step of every charged particle, which resolves this at the price of many more
+rows; it is the reference for the light of the default steps.
+
 Light thresholds.  A particle radiates Cherenkov light only while
 ``beta * n > 1``.  With ``cherenkov_index = n`` the kinetic threshold of a
 particle of mass ``M`` is ``T = M (1 / sqrt(1 - 1/n^2) - 1)``.  The run kills
@@ -164,6 +169,7 @@ class Config:
     production_cut_m: float = 0.5e-3    # range cut for gamma, e-, e+, proton
     cherenkov_index: float = 1.35
     em_max_energy_GeV: float = 1e7      # end of the electromagnetic tables of Geant4
+    max_step_m: float | None = None     # longest step of a charged particle; None: as Geant4 chooses
     kill_below_threshold: bool = True
     secondaries: str = "all"            # "all" or "none" (listed, not tracked)
     tau_decayer: str = "geant4"         # "geant4" (decay table) or "pythia"
@@ -184,6 +190,8 @@ class Config:
         for name in ("water_radius_m", "water_height_m", "production_cut_m"):
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be positive")
+        if self.max_step_m is not None and not self.max_step_m > 0:
+            raise ValueError("max_step_m must be positive or None")
         if not EM_MAX_ENERGY_RANGE_GEV[0] < self.em_max_energy_GeV < EM_MAX_ENERGY_RANGE_GEV[1]:
             raise ValueError("em_max_energy_GeV must lie between {:g} and {:g} GeV".format(*EM_MAX_ENERGY_RANGE_GEV))
         kinetic_threshold_MeV(1.0, self.cherenkov_index)
@@ -273,6 +281,7 @@ class _CoreEngine:
         settings.production_cut_m = config.production_cut_m
         settings.cherenkov_index = config.cherenkov_index
         settings.em_max_energy_GeV = config.em_max_energy_GeV
+        settings.max_step_m = config.max_step_m or 0.0
         settings.kill_below_threshold = config.kill_below_threshold
         settings.track_secondaries = config.secondaries == "all"
         settings.verbose = int(verbose)

@@ -168,3 +168,23 @@ def test_lighthit_light_is_that_of_the_rows(primary_steps):
     ends = np.flatnonzero(event["step_length_m"] > 0)
     expected = light_of_rows(gamma[ends - 1], gamma[ends], event["step_length_m"][ends]).sum()
     assert elements.light_at_reference_index().sum() == pytest.approx(FRANK_TAMM_PREFACTOR_NM_PER_M * expected, rel=1e-3)
+
+
+MAX_STEP_M = 2e-3
+
+
+@pytest.fixture(scope="module", params=["core", "geant4_pybind"])
+def limited_electron(request, tmp_path_factory):
+    """Electrons of 0.1 GeV with steps of at most MAX_STEP_M."""
+    if request.param == "geant4_pybind":
+        pytest.importorskip("geant4_pybind")
+    path = tmp_path_factory.mktemp(request.param) / "electron.h5"
+    return simulate(path, "--pdg", 11, "--energy-GeV", 0.1, "-n", 3, "--seed", 3, "--backend", request.param,
+                    "--max-step-m", MAX_STEP_M)
+
+
+def test_longest_step(limited_electron):
+    assert read_header(limited_electron)["config"]["max_step_m"] == MAX_STEP_M
+    longest = [read_event(limited_electron, k).tracks["step_length_m"].max() for k in range(3)]
+    # steps of the full length are there, and none is longer
+    np.testing.assert_allclose(longest, MAX_STEP_M, rtol=1e-9)

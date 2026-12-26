@@ -95,6 +95,10 @@ class _Detector(g4.G4VUserDetectorConstruction):
         world = g4.G4PVPlacement(None, g4.G4ThreeVector(), logical, "Water",
                                  None, False, 0, True)
         self.keep += [solid, logical, world]
+        if self.config.max_step_m is not None:
+            limits = g4.G4UserLimits(self.config.max_step_m * g4.m)
+            logical.SetUserLimits(limits)
+            self.keep.append(limits)
         return world
 
 
@@ -214,6 +218,8 @@ class PybindEngine:
         physics.SetVerboseLevel(verbose)
         # after the physics list, whose constructor resets the electromagnetic parameters
         g4.G4EmParameters.Instance().SetMaxEnergy(config.em_max_energy_GeV * g4.GeV)
+        if config.max_step_m is not None:
+            physics.RegisterPhysics(g4.G4StepLimiterPhysics())   # charged particles
         # the run manager owns and deletes the list: a Python reference kept
         # beyond this call makes the interpreter delete it again at exit
         self.run_manager.SetUserInitialization(physics)
