@@ -1005,22 +1005,21 @@ void SinkPlan::check() const
     fail("near-field settings");
 }
 
-void CellMap::clear()
-{
-  table_.clear();
-  keys_.clear();
-  sums_.clear();
-}
+namespace {
+
+constexpr std::uint32_t EMPTY_SLOT = std::numeric_limits<std::uint32_t>::max();
+
+}  // namespace
 
 void CellMap::grow()
 {
-  std::size_t size = std::max<std::size_t>(1024, 2 * table_.size());
-  table_.assign(size, -1);
-  const std::size_t count = this->size();
-  for (std::size_t i = 0; i < count; ++i) {
-    std::size_t slot = std::size_t(hash_key(&keys_[CELL_KEYS * i]) & (size - 1));
-    while (table_[slot] >= 0) slot = (slot + 1) & (size - 1);
-    table_[slot] = std::int64_t(i);
+  const std::size_t size = std::max<std::size_t>(1024, 2 * table_.size());
+  std::vector<std::uint32_t>().swap(table_);   // the old slots are not needed for the new ones
+  table_.assign(size, EMPTY_SLOT);
+  for (std::size_t i = 0; i < this->size(); ++i) {
+    std::size_t slot = std::size_t(hash_key(keys_.row(i)) & (size - 1));
+    while (table_[slot] != EMPTY_SLOT) slot = (slot + 1) & (size - 1);
+    table_[slot] = std::uint32_t(i);
   }
 }
 
@@ -1030,15 +1029,16 @@ void CellMap::add(const std::int64_t* key, const double* values)
   const std::size_t mask = table_.size() - 1;
   std::size_t slot = std::size_t(hash_key(key) & mask);
   while (true) {
-    const std::int64_t j = table_[slot];
-    if (j < 0) {
-      table_[slot] = std::int64_t(size());
-      keys_.insert(keys_.end(), key, key + CELL_KEYS);
-      sums_.insert(sums_.end(), values, values + CELL_SUMS);
+    const std::uint32_t j = table_[slot];
+    if (j == EMPTY_SLOT) {
+      if (size() >= EMPTY_SLOT) throw std::length_error("light sink: more than 2^32 - 1 cells");
+      table_[slot] = std::uint32_t(size());
+      keys_.append(key);
+      sums_.append(values);
       return;
     }
-    if (std::equal(key, key + CELL_KEYS, &keys_[CELL_KEYS * std::size_t(j)])) {
-      double* row = &sums_[CELL_SUMS * std::size_t(j)];
+    if (std::equal(key, key + CELL_KEYS, keys_.row(j))) {
+      double* row = sums_.row(j);
       for (int c = 0; c < CELL_SUMS; ++c) row[c] += values[c];
       return;
     }
@@ -1064,7 +1064,8 @@ void LightSink::reset()
 {
   wait();
   const int n_om = plan_.n_om();
-  results_.assign(plan_.components, ComponentResult{});
+  results_ = std::vector<ComponentResult>(plan_.components);
+  taken_ = false;
   for (ComponentResult& r : results_) {
     r.charge.assign(n_om, 0.0);
     r.skipped.assign(n_om, 0.0);
@@ -1104,6 +1105,7 @@ void LightSink::point(std::int64_t uid, int component, std::int64_t family, doub
 
 void LightSink::add(const SinkStep& step)
 {
+  if (taken_) throw std::logic_error("light sink: reset the sink before the next event, its result was taken");
   if (step.component < 0 || step.component >= plan_.components)
     throw std::out_of_range("light sink: step component outside the plan");
   ComponentResult& r = results_[step.component];
@@ -1135,6 +1137,20 @@ void LightSink::finish()
     process(working_);
   }
   have_last_ = false;
+}
+
+const std::vector<ComponentResult>& LightSink::results() const
+{
+  if (taken_) throw std::logic_error("light sink: the result was taken");
+  return results_;
+}
+
+std::vector<ComponentResult> LightSink::take()
+{
+  wait();
+  results();   // throws when they were taken before
+  taken_ = true;
+  return std::move(results_);
 }
 
 void LightSink::process(std::vector<SinkStep>& block)

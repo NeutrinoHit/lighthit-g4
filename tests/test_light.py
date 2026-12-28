@@ -91,6 +91,29 @@ def test_sink_equals_lighthit_and_does_not_depend_on_threads_or_blocks():
     assert results[0]["charge"].sum() > 0 and len(results[0]["cell_key"][1]) > 0
 
 
+def test_taken_cells_equal_the_result_and_leave_the_sink():
+    from lighthit_g4 import LightSink
+    shower = lh.SyntheticShower.gaussian(lh.SourcePose([3., -2., 5.], [0.3, 0.2, 0.93], 4.0),
+                                         charged_track_length_m=30., elements=3000, seed=2)
+    steps = replace(shower.elements, cone_model="spectral")
+    plan = StreamPlan.of(kernel(), steps.start_m[0], times_ns=4.0, axis=(0.3, 0.2, 0.93), components=2)
+    sink = LightSink(plan, threads=2)
+    # the second time in the sink that gave its cells away
+    for _ in range(2):
+        sink.reset()
+        sink.add_steps(steps)
+        sink.finish()
+        result, taken = sink.result(), sink.take_result()
+        assert set(result) == set(taken) and len(result["cell_key"][0]) > 0
+        for name in result:
+            for one, other in zip(result[name], taken[name]):
+                np.testing.assert_array_equal(one, other, err_msg=name)
+        with pytest.raises(RuntimeError):
+            sink.result()
+        with pytest.raises(RuntimeError):
+            sink.take_result()
+
+
 def ring_kernel(positions, **identifiers):
     """The water and the wavelengths of :func:`kernel` with other OMs, all with acceptance 1."""
     base = kernel()

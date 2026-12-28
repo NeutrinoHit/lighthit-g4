@@ -81,3 +81,11 @@ class LightSink:
     def result(self):
         """Dictionary of arrays (the layout of ``lighthit.streamed.stream_elements``)."""
         return self._sink.result()
+
+    def take_result(self):
+        """:meth:`result` with the cells moved out of the sink instead of copied.
+
+        The 60 million cells of a shower of 200 TeV take 12 GB. The sink has no result
+        afterwards (:meth:`result` raises) until :meth:`reset` or the next
+        ``Simulation.run``, which uses this method for ``Event.light``."""
+        return self._sink.take_result()

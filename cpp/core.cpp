@@ -773,14 +773,31 @@ nb::ndarray<nb::numpy, T> numpy_copy(const T* data, std::vector<std::size_t> sha
   return nb::ndarray<nb::numpy, T>(copy, shape.size(), shape.data(), owner);
 }
 
-nb::dict sink_result(const LightSink& sink)
+template <typename T, int COLUMNS>
+nb::ndarray<nb::numpy, T> numpy_copy(const RowArray<T, COLUMNS>& rows)
 {
-  const SinkPlan& p = sink.plan();
+  return numpy_copy(rows.data(), {rows.rows(), std::size_t(COLUMNS)});
+}
+
+// the memory of the rows as an array, without a copy
+template <typename T, int COLUMNS>
+nb::ndarray<nb::numpy, T> numpy_moved(RowArray<T, COLUMNS>& rows)
+{
+  if (rows.rows() == 0) return numpy_copy(rows);
+  const std::size_t shape[2] = {rows.rows(), std::size_t(COLUMNS)};
+  T* data = rows.release();
+  nb::capsule owner(data, [](void* p) noexcept { std::free(p); });
+  return nb::ndarray<nb::numpy, T>(data, 2, shape, owner);
+}
+
+// The results as a dictionary of arrays, all but the cells.
+nb::dict result_arrays(const SinkPlan& p, const std::vector<ComponentResult>& results)
+{
   const std::size_t K = p.components, n = p.n_om(), bins = p.n_bins;
   std::vector<double> charge, binned, skipped, earliest, light, ring_light;
   std::vector<std::int64_t> pairs, tested, steps, ring_steps;
-  nb::list keys, sums, kept;
-  for (const ComponentResult& r : sink.results()) {
+  nb::list kept;
+  for (const ComponentResult& r : results) {
     charge.insert(charge.end(), r.charge.begin(), r.charge.end());
     binned.insert(binned.end(), r.bins.begin(), r.bins.end());
     skipped.insert(skipped.end(), r.skipped.begin(), r.skipped.end());
@@ -791,9 +808,6 @@ nb::dict sink_result(const LightSink& sink)
     tested.push_back(r.tested);
     steps.push_back(r.steps);
     ring_steps.push_back(r.ring_steps);
-    const std::size_t cells = r.cells.size();
-    keys.append(numpy_copy(r.cells.keys().data(), {cells, std::size_t(CELL_KEYS)}));
-    sums.append(numpy_copy(r.cells.sums().data(), {cells, std::size_t(CELL_SUMS)}));
     // kept steps: x y z dx dy dz length c0 c2 beta t0 t1
     std::vector<double> rows;
     rows.reserve(12 * r.kept.size());
@@ -813,9 +827,35 @@ nb::dict sink_result(const LightSink& sink)
   out["ring_steps"] = numpy_copy(ring_steps.data(), {K});
   out["light"] = numpy_copy(light.data(), {K});
   out["ring_light"] = numpy_copy(ring_light.data(), {K});
+  out["kept_steps"] = kept;
+  return out;
+}
+
+nb::dict sink_result(const LightSink& sink)
+{
+  nb::dict out = result_arrays(sink.plan(), sink.results());
+  nb::list keys, sums;
+  for (const ComponentResult& r : sink.results()) {
+    keys.append(numpy_copy(r.cells.keys()));
+    sums.append(numpy_copy(r.cells.sums()));
+  }
   out["cell_key"] = keys;
   out["cell_sums"] = sums;
-  out["kept_steps"] = kept;
+  return out;
+}
+
+// the same result with the cells moved out of the sink: 5 to 9 GB of them are never held twice
+nb::dict take_result(LightSink& sink)
+{
+  std::vector<ComponentResult> results = sink.take();
+  nb::dict out = result_arrays(sink.plan(), results);
+  nb::list keys, sums;
+  for (ComponentResult& r : results) {
+    keys.append(numpy_moved(r.cells.keys()));
+    sums.append(numpy_moved(r.cells.sums()));
+  }
+  out["cell_key"] = keys;
+  out["cell_sums"] = sums;
   return out;
 }
 
@@ -895,6 +935,7 @@ NB_MODULE(_core, module)
     .def("add_points", &sink_points, "uid"_a, "component"_a, "family"_a, "x"_a, "y"_a, "z"_a, "t"_a,
          "beta"_a, "step_length"_a)
     .def("result", &sink_result)
+    .def("take_result", &take_result)
     .def_prop_ro("threads", &LightSink::threads)
     .def_prop_ro("components", [](const LightSink& s) { return s.plan().components; });
 

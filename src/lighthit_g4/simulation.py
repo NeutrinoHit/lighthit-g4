@@ -434,4 +434,4 @@ class Simulation:
         self.events_done += 1
         self.primary_species.update(int(p.pdgid) for p in primaries)
         return Event(index, primaries, seed, tracks, particles, cpu, info,
-                     None if light is None else light.result())
+                     None if light is None else light.take_result())

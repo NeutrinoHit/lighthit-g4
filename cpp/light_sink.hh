@@ -22,10 +22,13 @@
 // muon anyway.
 #pragma once
 
+#include <algorithm>
 #include <array>
-#include <limits>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <memory>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -87,19 +90,60 @@ struct SinkChunk;
 constexpr int CELL_KEYS = 8;   // the 7 keys of emission_cells.cell_keys and the family
 constexpr int CELL_SUMS = 17;
 
+// Rows of numbers that grow with realloc.  A shower of 200 TeV has 26 million cells in one
+// component, 5 GB: Linux moves the pages of such a block instead of copying them, so the rows
+// never exist twice, and the pages beyond the last row are not used.
+template <typename T, int COLUMNS>
+class RowArray {
+ public:
+  std::size_t rows() const { return rows_; }
+  const T* data() const { return data_.get(); }
+  T* row(std::size_t i) { return data_.get() + COLUMNS * i; }
+  const T* row(std::size_t i) const { return data_.get() + COLUMNS * i; }
+  void append(const T* values)
+  {
+    if (rows_ == capacity_) reserve(std::max<std::size_t>(1024, 2 * capacity_));
+    std::copy(values, values + COLUMNS, row(rows_));
+    ++rows_;
+  }
+  // the memory itself (free() it); the array is empty afterwards
+  T* release()
+  {
+    rows_ = capacity_ = 0;
+    return data_.release();
+  }
+
+ private:
+  struct Free {
+    void operator()(T* p) const { std::free(p); }
+  };
+  void reserve(std::size_t capacity)
+  {
+    void* moved = std::realloc(data_.get(), capacity * COLUMNS * sizeof(T));
+    if (moved == nullptr) throw std::bad_alloc();
+    data_.release();   // realloc has freed or kept it
+    data_.reset(static_cast<T*>(moved));
+    capacity_ = capacity;
+  }
+  std::unique_ptr<T[], Free> data_;
+  std::size_t rows_ = 0, capacity_ = 0;
+};
+
 // finest-level cells of one component: open addressing on the integer keys
 class CellMap {
  public:
   void add(const std::int64_t* key, const double* values);
-  std::size_t size() const { return keys_.size() / CELL_KEYS; }
-  const std::vector<std::int64_t>& keys() const { return keys_; }
-  const std::vector<double>& sums() const { return sums_; }
-  void clear();
+  std::size_t size() const { return keys_.rows(); }
+  RowArray<std::int64_t, CELL_KEYS>& keys() { return keys_; }
+  RowArray<double, CELL_SUMS>& sums() { return sums_; }
+  const RowArray<std::int64_t, CELL_KEYS>& keys() const { return keys_; }
+  const RowArray<double, CELL_SUMS>& sums() const { return sums_; }
 
  private:
   void grow();
-  std::vector<std::int64_t> table_, keys_;
-  std::vector<double> sums_;
+  std::vector<std::uint32_t> table_;   // cell of every slot, EMPTY_SLOT for none
+  RowArray<std::int64_t, CELL_KEYS> keys_;
+  RowArray<double, CELL_SUMS> sums_;
 };
 
 struct ComponentResult {
@@ -127,9 +171,12 @@ class LightSink {
   void add(const SinkStep& step);
   // process what is left; results are valid afterwards
   void finish();
+  // the results themselves, for a caller that moves the cells out of the sink; until the next
+  // reset the sink then has no result
+  std::vector<ComponentResult> take();
 
   const SinkPlan& plan() const { return plan_; }
-  const std::vector<ComponentResult>& results() const { return results_; }
+  const std::vector<ComponentResult>& results() const;
   int threads() const { return threads_; }
   std::size_t block_size = std::size_t(1) << 18;
 
@@ -141,6 +188,7 @@ class LightSink {
   SinkPlan plan_;
   int threads_;
   std::vector<ComponentResult> results_;
+  bool taken_ = false;   // take() has moved the results out
   std::vector<SinkStep> filling_, working_;
   std::vector<std::unique_ptr<SinkChunk>> parts_;   // per chunk, cleared after every block
   std::thread worker_;

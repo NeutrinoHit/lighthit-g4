@@ -225,7 +225,8 @@ event = sim.run(primaries, light=sink,
                 components=[0, 0, 0, 0, 0, 1],      # light component of each primary
                 decay_components=[None] * 5 + [2],  # and of its decay products
                 tracks=False, particles="primaries")
-response = transport([SourceComponent("shower", s) for s in streamed_showers(plan, event.light)])
+showers = streamed_showers(plan, event.light, release_cells=True)  # frees the cells it has read
+response = transport([SourceComponent("shower", s) for s in showers])
 ```
 
 Every other particle belongs to its parent's component. `tracks=False` stores
@@ -263,11 +264,17 @@ response = transport([SourceComponent("muon", muon)])
 ```
 
 A pseudo ν_τ CC event of 200 TeV (95 million charged steps, three light
-components, 64-core Linux machine): 387 s with the sink and a peak of 17 GB
+components, 64-core Linux machine): 387 s with the sink
 (43 million finest cells), against 509 s and a 17.8 GB file with the steps;
 both runs give the same light bit for bit. LightHit then needs 724 s for the
 event instead of 81 s reading and 1130 s from the stored steps, with the same
 active OMs and order 0 (details in LightHit's `docs/streamed-showers.md`).
+
+The sink takes about 200 bytes for each finest cell. `Event.light` gets its cells
+without a copy: an event with 118 million steps and 60 million cells needs 13.9 GB
+(25.8 GB with a copy). The whole way of such an event, Geant4 and LightHit in one
+process with 8 threads, passes under a limit of 16 GB for the process; the system needs
+its own memory beside that.
 
 ## Tests
 
